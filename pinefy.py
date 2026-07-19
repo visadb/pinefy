@@ -644,7 +644,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--nordnet", help="Nordnet stock CSV export (stocks omitted "
                     "if not given)")
-    ap.add_argument("--crypto", help="crypto ledger from verot.py (crypto "
+    ap.add_argument("--crypto", help="custom crypto ledger (crypto "
                     "omitted if not given; requires --rates)")
     ap.add_argument("--rates",
                     help="USD-per-EUR daily CSV; required with --crypto")
