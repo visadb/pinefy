@@ -1,0 +1,14 @@
+# Generated output and personal data — never commit (embeds real trades/holdings)
+*.pine
+.pinefy_ticker_cache
+
+# Input data
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+venv/
+.venv/
