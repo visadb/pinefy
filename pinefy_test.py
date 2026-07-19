@@ -266,8 +266,8 @@ def test_cli_requires_at_least_one_source() -> None:
     _expect_exit([])
 
 
-def test_cli_requires_rates_when_transaktiot_given() -> None:
-    _expect_exit(["--transaktiot", "some.csv"])
+def test_cli_requires_rates_when_crypto_given() -> None:
+    _expect_exit(["--crypto", "some.csv"])
 
 
 def test_cli_errors_on_missing_given_file() -> None:

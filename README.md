@@ -20,7 +20,7 @@ Give either or both; a source is included only when its argument is passed.
   fixed exchange priority (`XETR → OMXHEX → NYSE → NASDAQ → CBOE`, else the best
   remaining listing). Resolved mappings are cached in an editable
   `.pinefy_ticker_cache` (JSON); hand-edits always win.
-- **Crypto ledger** (`--transaktiot`, requires `--rates`): EUR↔{BTC,ETH,SOL}
+- **Crypto ledger** (`--crypto`, requires `--rates`): EUR↔{BTC,ETH,SOL}
   conversions, each shown on the Kraken EUR chart at its EUR price and on the
   Binance USDT chart at `EUR price × (USD per EUR)` from the `--rates` daily
   series (as-of-previous lookup).
@@ -32,10 +32,10 @@ Give either or both; a source is included only when its argument is passed.
 python3 pinefy.py --nordnet events.csv
 
 # Crypto only (rates required)
-python3 pinefy.py --transaktiot ledger.csv --rates eurusd.csv
+python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
 
 # Both, into one indicator
-python3 pinefy.py --nordnet events.csv --transaktiot ledger.csv --rates eurusd.csv
+python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
 ```
 
 Then paste `trades.pine` (default output) into TradingView's Pine editor and add
