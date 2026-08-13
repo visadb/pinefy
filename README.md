@@ -19,7 +19,7 @@ Give either or both; a source is included only when its argument is passed.
   to a TradingView ticker via TradingView's symbol search, disambiguated by a
   fixed exchange priority (`XETR → OMXHEX → NYSE → NASDAQ → CBOE`, else the best
   remaining listing). Resolved mappings are cached in an editable
-  `.pinefy_ticker_cache` (JSON); hand-edits always win.
+  `.pinefy_ticker_cache.json`; hand-edits always win.
 - **Crypto ledger** (`--crypto`, requires `--rates`): EUR↔{BTC,ETH,SOL}
   conversions, each shown on the Kraken EUR chart at its EUR price and on the
   Binance USDT chart at `EUR price × (USD per EUR)` from the `--rates` daily
@@ -42,7 +42,8 @@ Then paste `trades.pine` (default output) into TradingView's Pine editor and add
 it to a chart. Adjust the **Marker half-width (bars)** input to taste.
 
 Other flags: `--no-network` (use only the cache), `--refresh` (re-resolve all
-ISINs), `--insecure` (TLS-intercepting proxies), `--output`, `--cache`.
+ISINs), `--insecure` (TLS-intercepting proxies), `--adjustments`, `--output`,
+`--cache`.
 
 ## Input file formats
 
@@ -122,6 +123,56 @@ from
 Gaps (weekends/holidays) are fine; the most recent value on or before each trade
 date is used.
 
+### `--adjustments` — corporate action adjustments (optional)
+
+TradingView charts show *adjusted* history: a split or a spin-off rescales
+every candle before the ex-date. Trades made before such an event were priced
+on the old scale, so their markers float away from the candles unless they are
+rescaled too. `.pinefy_adjustments.json` (hand-edited) supplies the factors,
+keyed by TradingView ticker:
+
+```json
+{
+  "XETR:TKA": [
+    { "date": "2025-10-20", "price": 0.65,
+      "gives": { "ticker": "XETR:TKMS", "qty": 6.7, "cost": 52.71 },
+      "note": "SPIN OFF TKA -> TKMS 20:1" }
+  ],
+  "XETR:NVD": [
+    { "date": "2024-06-10", "price": 0.1, "qty": 10, "note": "split 1 -> 10" }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `date` | Ex-date, `YYYY-MM-DD`. Required. |
+| `price` | Price multiplier for trades **before** the ex-date. Default `1.0`. |
+| `qty` | Quantity multiplier for those trades. Default `1.0`. |
+| `gives` | Optional: shares received, drawn as a buy marker on `ticker` at `cost` (per-share cost basis carved out of the parent). |
+| `note` | Free text, ignored by the tool — record how the factor was derived. |
+
+A trade **on** the ex-date is left alone: it already printed at the new price.
+Several events on one ticker compound, so list order does not matter. An entry
+with no `price`, `qty` or `gives` is legal and means "reviewed, nothing to
+adjust" — use it to silence the warning below.
+
+**Deriving the factors.** A split or bonus issue is just `price = 1 / ratio`
+and `qty = ratio`. A spin-off needs the parent's last cum-date close and the
+value that left the share:
+
+```
+value out per parent share = child shares per parent x child reference price
+factor                     = (cum-date close - value out) / cum-date close
+gives.cost                 = (1 - factor) x parent cost / gives.qty
+```
+
+**Unconfigured events are reported.** pinefy scans the Nordnet export for
+splits, spin-offs and bonus issues and warns on stderr about any that no entry
+covers, so a future corporate action cannot silently misplace your markers.
+Spin-offs are booked against the *child* instrument, so an entry on the parent
+acknowledges them through its `gives.ticker`.
+
 ## How markers merge
 
 Trades are grouped per *period* — a day on intraday/daily charts, the whole bar
@@ -144,6 +195,7 @@ pycodestyle pinefy.py pinefy_test.py
 
 ## Privacy
 
-The generated `.pine` file and the `.pinefy_ticker_cache` embed your actual
-trade prices, dates, volumes, and holdings. They are git-ignored here — keep
-them out of any public repository.
+The generated `.pine` file, the `.pinefy_ticker_cache.json` and the
+`.pinefy_adjustments.json` embed your actual trade prices, dates, volumes, holdings
+and cost bases. They are git-ignored here — keep them out of any public
+repository.

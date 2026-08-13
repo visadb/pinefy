@@ -20,17 +20,24 @@ Usage:
     python3 pinefy.py --nordnet events.csv
     python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
     python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
-    # flags: --no-network (cache only), --refresh, --insecure, --output, --cache
+    # flags: --no-network (cache only), --refresh, --insecure, --output,
+    #        --cache, --adjustments
 
-The ISIN -> ticker cache lives in ``.pinefy_ticker_cache`` (JSON). Hand-edited
+The ISIN -> ticker cache lives in ``.pinefy_ticker_cache.json``. Hand-edited
 mappings always win and are never overwritten; a ``null`` value marks an ISIN
 known to have no TradingView listing so it is not queried again.
+
+Corporate actions (splits, spin-offs) live in ``.pinefy_adjustments.json``
+(hand-edited): per TradingView ticker, a list of dated events with ``price`` and
+``qty`` multipliers applied to trades before the ex-date, plus an optional
+``gives`` leg that draws the shares received on the receiving chart.
 """
 from __future__ import annotations
 
 import argparse
 import bisect
 import csv
+import datetime
 import json
 import os
 import re
@@ -44,11 +51,18 @@ from typing import Dict, List, Optional, Tuple
 # --- constants -------------------------------------------------------------
 
 DEFAULT_OUTPUT = "trades.pine"
-DEFAULT_CACHE = ".pinefy_ticker_cache"
+DEFAULT_CACHE = ".pinefy_ticker_cache.json"
+DEFAULT_ADJUSTMENTS = ".pinefy_adjustments.json"
 
 BUY = "OSTO"
 SELL = "MYYNTI"
 TRADE_TYPES = (BUY, SELL)
+
+# Nordnet event types that change a chart's historical prices. A split is
+# booked as a pair (shares out, shares in); a spin-off and a bonus issue are
+# booked as share dividends.
+CORPORATE_ACTIONS = ("SPLIT AP JÄTTÖ", "SPLIT AP OTTO", "OSINKO AP JÄTTÖ",
+                     "RAHASTOANTI AP JÄTTÖ")
 
 # Crypto: coin -> (Kraken EUR ticker, Binance USDT ticker). The EUR ticker gets
 # the native EUR price; the USDT ticker gets EUR price * (USD per EUR) rate.
@@ -74,6 +88,9 @@ _HTTP_HEADERS = {
 }
 
 _TAG_RE = re.compile(r"<[^>]+>")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_EVENT_KEYS = {"date", "price", "qty", "gives", "note"}
+_GIVES_KEYS = {"ticker", "qty", "cost"}
 
 
 # --- data model ------------------------------------------------------------
@@ -88,6 +105,15 @@ class Trade:
     qty: float
     price: float
     ymd: int  # trade date as YYYYMMDD
+
+
+@dataclass
+class CorporateAction:
+    """A split / spin-off / bonus-issue row from the Nordnet export."""
+    isin: str
+    ymd: int
+    name: str
+    text: str  # the export's Tapahtumateksti, e.g. "SPIN OFF TKA -> TKMS 20 : 1"
 
 
 @dataclass
@@ -175,6 +201,34 @@ def read_trades(path: str) -> List[Trade]:
     return trades
 
 
+def read_corporate_actions(path: str) -> List[CorporateAction]:
+    """Collect corporate-action rows, one per (ISIN, trade date).
+
+    Splits appear as two rows (shares out, shares in), so rows are
+    de-duplicated on (ISIN, date) and the first row's text wins."""
+    seen: Dict[Tuple[str, int], CorporateAction] = {}
+    with open(path, encoding="utf-16", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for row in reader:
+            kind = (row.get("Tapahtumatyyppi") or "").strip()
+            if kind not in CORPORATE_ACTIONS:
+                continue
+            isin = (row.get("ISIN") or "").strip()
+            if not isin:
+                continue
+            try:
+                ymd = _to_ymd(row["Kauppapäivä"])
+            except (KeyError, ValueError):
+                continue
+            seen.setdefault((isin, ymd), CorporateAction(
+                isin=isin,
+                ymd=ymd,
+                name=(row.get("Arvopaperi") or "").strip(),
+                text=(row.get("Tapahtumateksti") or "").strip(),
+            ))
+    return list(seen.values())
+
+
 # --- ISIN -> ticker resolution ---------------------------------------------
 
 def _http_get(url: str, insecure: bool) -> str:
@@ -250,17 +304,20 @@ class Resolution:
     cross_currency: List[tuple] = field(default_factory=list)  # (isin, ticker, cur)
 
 
-def resolve_all(trades: List[Trade], cache: Dict[str, Optional[str]],
+def resolve_all(isins: List[Tuple[str, str]], cache: Dict[str, Optional[str]],
                 *, use_network: bool, refresh: bool,
                 insecure: bool) -> Resolution:
-    """Resolve every distinct ISIN to a ticker, updating ``cache`` in place."""
-    res = Resolution()
-    # ISIN -> (name, traded currency) for reporting; first seen wins.
-    meta: Dict[str, str] = {}
-    for t in trades:
-        meta.setdefault(t.isin, t.name)
+    """Resolve every distinct ISIN to a ticker, updating ``cache`` in place.
 
-    for isin in dict.fromkeys(t.isin for t in trades):
+    Takes ``(isin, name)`` pairs so corporate-action instruments — which may
+    never appear in a trade row — are resolved alongside traded ones."""
+    res = Resolution()
+    # ISIN -> name for reporting; first seen wins.
+    meta: Dict[str, str] = {}
+    for isin, name in isins:
+        meta.setdefault(isin, name)
+
+    for isin in dict.fromkeys(i for i, _ in isins):
         name = meta.get(isin, "")
         cached = cache.get(isin, "__missing__")
         need_lookup = refresh or cached == "__missing__"
@@ -325,6 +382,245 @@ def aggregate(priced: List[PricedTrade]) -> Buckets:
         by_day = buckets.setdefault(p.ticker, {})
         by_day.setdefault(p.ymd, DayBucket()).add(p.is_buy, p.qty, p.price)
     return buckets
+
+
+# --- adjustments (corporate actions) ----------------------------------------
+
+@dataclass
+class Gives:
+    """Shares received from a corporate action, drawn on the receiving chart.
+
+    ``cost`` is the per-share cost basis carved out of the parent position,
+    in the receiving chart's currency."""
+    ticker: str
+    qty: float
+    cost: float
+
+
+@dataclass
+class Adjustment:
+    """One corporate action on one ticker's price series.
+
+    ``price`` and ``qty`` are multipliers for trades dated strictly before the
+    ex-date: a split sets both, a spin-off only ``price`` (the number of parent
+    shares held does not change)."""
+    ymd: int  # ex-date as YYYYMMDD
+    price: float = 1.0
+    qty: float = 1.0
+    gives: Optional[Gives] = None
+    note: str = ""  # free text; provenance for how the factor was derived
+
+
+# Hand-edited shape: {ticker: [Adjustment, ...]}
+Adjustments = Dict[str, List[Adjustment]]
+
+
+def load_adjustments(path: str) -> Adjustments:
+    """Read the hand-edited corporate-action file; missing file means none.
+
+    Anything malformed raises ``ValueError``: a subtly wrong hand-edit must
+    stop the run rather than quietly draw wrong markers."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: top level must be an object of "
+                         "ticker -> [events]")
+    out: Adjustments = {}
+    for ticker, events in raw.items():
+        if not isinstance(events, list):
+            raise ValueError(f"{path}: {ticker}: value must be a list of events")
+        out[str(ticker)] = [_parse_event(path, str(ticker), e) for e in events]
+    return out
+
+
+def _parse_event(path: str, ticker: str, raw: object) -> Adjustment:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: {ticker}: each event must be an object")
+    date = str(raw.get("date", ""))
+    where = f"{path}: {ticker} {date or '<no date>'}"
+    unknown = set(raw) - _EVENT_KEYS
+    if unknown:
+        raise ValueError(f"{where}: unknown field(s): "
+                         f"{', '.join(sorted(unknown))}")
+    note = raw.get("note", "")
+    if not isinstance(note, str):
+        raise ValueError(f"{where}: note must be a string")
+    return Adjustment(
+        ymd=_parse_ex_date(where, date),
+        price=_factor(where, "price", raw.get("price", 1.0)),
+        qty=_factor(where, "qty", raw.get("qty", 1.0)),
+        gives=_parse_gives(where, raw.get("gives")),
+        note=note,
+    )
+
+
+def _parse_ex_date(where: str, date: str) -> int:
+    """Validate a zero-padded YYYY-MM-DD ex-date and return it as YYYYMMDD."""
+    if not _DATE_RE.fullmatch(date):
+        raise ValueError(f"{where}: date must be YYYY-MM-DD")
+    try:
+        datetime.date(int(date[:4]), int(date[5:7]), int(date[8:]))
+    except ValueError as exc:
+        raise ValueError(f"{where}: date is not a real date: {exc}") from exc
+    return _to_ymd(date)
+
+
+def _number(where: str, field: str, value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{where}: {field} must be a number")
+    return float(value)
+
+
+def _factor(where: str, field: str, value: object) -> float:
+    number = _number(where, field, value)
+    if number <= 0:
+        raise ValueError(f"{where}: {field} must be > 0")
+    return number
+
+
+def _parse_gives(where: str, raw: object) -> Optional[Gives]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: gives must be an object")
+    unknown = set(raw) - _GIVES_KEYS
+    if unknown:
+        raise ValueError(f"{where}: gives has unknown field(s): "
+                         f"{', '.join(sorted(unknown))}")
+    ticker = raw.get("ticker", "")
+    if not isinstance(ticker, str) or not ticker:
+        raise ValueError(f"{where}: gives.ticker must be a non-empty string")
+    cost = _number(where, "gives.cost", raw.get("cost"))
+    if cost < 0:
+        raise ValueError(f"{where}: gives.cost must be >= 0")
+    return Gives(ticker=ticker, qty=_factor(where, "gives.qty",
+                                            raw.get("qty")), cost=cost)
+
+
+def received_trades(adj: Adjustments) -> List[PricedTrade]:
+    """Synthetic buy markers for shares received from corporate actions.
+
+    Emitted before ``apply_adjustments`` so a later event on the receiving
+    chart scales them like any real trade."""
+    out: List[PricedTrade] = []
+    for events in adj.values():
+        for event in events:
+            if event.gives:
+                out.append(PricedTrade(ticker=event.gives.ticker,
+                                       ymd=event.ymd, is_buy=True,
+                                       qty=event.gives.qty,
+                                       price=event.gives.cost))
+    return out
+
+
+def apply_adjustments(priced: List[PricedTrade],
+                      adj: Adjustments) -> List[PricedTrade]:
+    """Scale each trade by the corporate actions that happened after it.
+
+    An event dated D applies to trades strictly before D — a trade on the
+    ex-date already prints at the new price. Factors multiply, so the order of
+    events within a ticker does not matter."""
+    out: List[PricedTrade] = []
+    for p in priced:
+        price_factor = 1.0
+        qty_factor = 1.0
+        for event in adj.get(p.ticker, []):
+            if event.ymd > p.ymd:
+                price_factor *= event.price
+                qty_factor *= event.qty
+        if price_factor == 1.0 and qty_factor == 1.0:
+            out.append(p)
+        else:
+            out.append(PricedTrade(ticker=p.ticker, ymd=p.ymd,
+                                   is_buy=p.is_buy, qty=p.qty * qty_factor,
+                                   price=p.price * price_factor))
+    return out
+
+
+def _ymd_to_iso(ymd: int) -> str:
+    """20251020 -> '2025-10-20'."""
+    return f"{ymd // 10000:04d}-{ymd // 100 % 100:02d}-{ymd % 100:02d}"
+
+
+def _acknowledged(adj: Adjustments, ticker: str, ymd: int) -> bool:
+    """True when the file already accounts for this chart's event on this date.
+
+    A spin-off is booked against the CHILD instrument, so an entry on the
+    parent acknowledges it through its ``gives.ticker``. The broker's free
+    text is deliberately not parsed — the formats disagree between events."""
+    for key, events in adj.items():
+        for event in events:
+            if event.ymd != ymd:
+                continue
+            if key == ticker:
+                return True
+            if event.gives and event.gives.ticker == ticker:
+                return True
+    return False
+
+
+def report_unadjusted(actions: List[CorporateAction],
+                      cache: Dict[str, Optional[str]],
+                      adj: Adjustments) -> None:
+    """Warn about corporate actions that have no adjustment configured.
+
+    An ISIN cached as ``None`` is skipped: it has no chart, so no marker can
+    be wrong. An ISIN absent from the cache was never looked up (for instance
+    under ``--no-network``) and is reported by ISIN and name."""
+    rows: List[Tuple[str, CorporateAction]] = []
+    for action in sorted(actions, key=lambda a: (a.ymd, a.isin)):
+        if action.isin in cache and cache[action.isin] is None:
+            continue
+        ticker = cache.get(action.isin)
+        if ticker and _acknowledged(adj, ticker, action.ymd):
+            continue
+        rows.append((ticker or f"{action.isin} ({action.name})", action))
+    if not rows:
+        return
+    width = max(len(label) for label, _ in rows)
+    print("\nCorporate actions with no adjustment configured — add an entry "
+          "to the adjustments file:", file=sys.stderr)
+    for label, action in rows:
+        print(f"  ! {label:<{width}}  {_ymd_to_iso(action.ymd)}  {action.text}",
+              file=sys.stderr)
+
+
+def adjustment_summary(priced: List[PricedTrade], adj: Adjustments,
+                       received: List[PricedTrade]) -> List[str]:
+    """Human-readable lines describing what the adjustments did.
+
+    Counts are of trades, before aggregation into per-day markers. The factors
+    are only spelled out when a ticker has a single event; with several, the
+    per-trade product differs by date and a single figure would mislead."""
+    lines: List[str] = []
+    for ticker in sorted(adj):
+        events = adj[ticker]
+        n = sum(1 for p in priced
+                if p.ticker == ticker and any(
+                    e.ymd > p.ymd and (e.price != 1.0 or e.qty != 1.0)
+                    for e in events))
+        if not n:
+            continue
+        detail = ""
+        if len(events) == 1:
+            parts = []
+            if events[0].price != 1.0:
+                parts.append(f"x{events[0].price:g} price")
+            if events[0].qty != 1.0:
+                parts.append(f"x{events[0].qty:g} qty")
+            if parts:
+                detail = f" ({', '.join(parts)})"
+        lines.append(f"Adjusted {n} trade(s) on {ticker}{detail}.")
+    if received:
+        tickers = ", ".join(sorted({p.ticker for p in received}))
+        lines.append(f"Added {len(received)} trade(s) from corporate "
+                     f"actions: {tickers}.")
+    return lines
 
 
 # --- crypto (transaktiot.csv) + EUR/USD rate -------------------------------
@@ -613,17 +909,29 @@ def _report_stocks(res: Resolution) -> None:
             print(f"  {isin}  {name}")
 
 
-def _stock_priced(args: argparse.Namespace) -> List[PricedTrade]:
-    """Read + resolve Nordnet stock trades from --nordnet."""
+def _stock_priced(args: argparse.Namespace,
+                  adj: Adjustments) -> List[PricedTrade]:
+    """Read + resolve Nordnet stock trades from --nordnet, and report any
+    corporate action that has no adjustment configured."""
     trades = read_trades(args.nordnet)
+    actions = read_corporate_actions(args.nordnet)
     print(f"Read {len(trades)} stock trade(s) from {args.nordnet}.")
     cache = load_cache(args.cache)
-    res = resolve_all(trades, cache, use_network=not args.no_network,
+    isins = [(t.isin, t.name) for t in trades]
+    isins += [(a.isin, a.name) for a in actions]
+    res = resolve_all(isins, cache, use_network=not args.no_network,
                       refresh=args.refresh, insecure=args.insecure)
     save_cache(args.cache, cache)
     priced = stock_priced_trades(trades, res.mapping)
     print(f"  resolved {len(res.mapping)} ISIN(s).")
+    # An ISIN with no trades (corporate-action-only, e.g. an untraded
+    # instrument on the other side of a spin-off) has nothing "omitted" —
+    # it is reported separately by report_unadjusted below.
+    traded_isins = {t.isin for t in trades}
+    res.unresolved = [pair for pair in res.unresolved
+                      if pair[0] in traded_isins]
     _report_stocks(res)
+    report_unadjusted(actions, cache, adj)
     return priced
 
 
@@ -650,6 +958,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="USD-per-EUR daily CSV; required with --crypto")
     ap.add_argument("--output", default=DEFAULT_OUTPUT, help="Pine script path")
     ap.add_argument("--cache", default=DEFAULT_CACHE, help="ISIN->ticker cache")
+    ap.add_argument("--adjustments",
+                    help=f"corporate action adjustments JSON "
+                         f"(default: {DEFAULT_ADJUSTMENTS})")
     ap.add_argument("--no-network", action="store_true",
                     help="use only the existing cache; do not query TradingView")
     ap.add_argument("--refresh", action="store_true",
@@ -664,15 +975,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("--rates is required when --crypto is given")
     for flag, path in (("--nordnet", args.nordnet),
                        ("--crypto", args.crypto),
-                       ("--rates", args.rates)):
+                       ("--rates", args.rates),
+                       ("--adjustments", args.adjustments)):
         if path and not os.path.exists(path):
             ap.error(f"{flag}: file not found: {path}")
 
+    try:
+        adj = load_adjustments(args.adjustments or DEFAULT_ADJUSTMENTS)
+    except ValueError as exc:
+        ap.error(str(exc))
+
     priced: List[PricedTrade] = []
     if args.nordnet:
-        priced += _stock_priced(args)
+        priced += _stock_priced(args, adj)
     if args.crypto:
         priced += _crypto_priced(args)
+    received = received_trades(adj)
+    priced += received
+    for line in adjustment_summary(priced, adj, received):
+        print(line)
+    priced = apply_adjustments(priced, adj)
     buckets = aggregate(priced)
     pine = generate_pine(buckets)
     with open(args.output, "w", encoding="utf-8") as f:

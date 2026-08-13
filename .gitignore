@@ -1,6 +1,7 @@
 # Generated output and personal data — never commit (embeds real trades/holdings)
 *.pine
-.pinefy_ticker_cache
+.pinefy_ticker_cache.json
+.pinefy_adjustments.json
 
 # Input data
 *.csv

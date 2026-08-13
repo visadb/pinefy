@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 
 import pinefy
@@ -12,7 +13,7 @@ import pinefy
 HEADER = "\t".join([
     "Id", "Kirjauspäivä", "Kauppapäivä", "Maksupäivä", "Salkku",
     "Tapahtumatyyppi", "Arvopaperi", "ISIN", "Määrä", "Kurssi", "Korko",
-    "Kokonaiskulut", "Valuutta", "Summa",
+    "Kokonaiskulut", "Valuutta", "Summa", "Tapahtumateksti",
 ])
 
 
@@ -22,7 +23,7 @@ def _row(**over: str) -> str:
         "Maksupäivä": "2026-01-04", "Salkku": "1", "Tapahtumatyyppi": "OSTO",
         "Arvopaperi": "Reaktor Group", "ISIN": "FI4000603105", "Määrä": "1000",
         "Kurssi": "7,74", "Korko": "0", "Kokonaiskulut": "5,42",
-        "Valuutta": "EUR", "Summa": "7734,58",
+        "Valuutta": "EUR", "Summa": "7734,58", "Tapahtumateksti": "",
     }
     cells.update(over)
     order = HEADER.split("\t")
@@ -411,3 +412,471 @@ def test_generate_pine_includes_crypto_guards_and_format() -> None:
     assert 'syminfo.tickerid == "BINANCE:BTCUSDT"' in src
     # adaptive decimal formatting for the volume label
     assert 'str.tostring(qty, "#.####")' in src
+
+
+# --- adjustments: loading --------------------------------------------------
+
+def _write_adj(obj: object) -> str:
+    fd, path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    return path
+
+
+def _adj_error(obj: object) -> str:
+    """Load a bad adjustments file; return the error message it raised."""
+    path = _write_adj(obj)
+    try:
+        pinefy.load_adjustments(path)
+    except ValueError as exc:
+        return str(exc)
+    finally:
+        os.unlink(path)
+    raise AssertionError("expected ValueError")
+
+
+def test_load_adjustments_factors_default_to_one() -> None:
+    path = _write_adj({"XETR:TKA": [{"date": "2025-10-20"}]})
+    adj = pinefy.load_adjustments(path)
+    os.unlink(path)
+    e = adj["XETR:TKA"][0]
+    assert e.ymd == 20251020
+    assert e.price == 1.0 and e.qty == 1.0
+    assert e.gives is None and e.note == ""
+
+
+def test_load_adjustments_full_entry() -> None:
+    path = _write_adj({"XETR:TKA": [{
+        "date": "2025-10-20", "price": 0.65,
+        "gives": {"ticker": "XETR:TKMS", "qty": 6.7, "cost": 52.71},
+        "note": "SPIN OFF TKA -> TKMS 20:1",
+    }]})
+    adj = pinefy.load_adjustments(path)
+    os.unlink(path)
+    e = adj["XETR:TKA"][0]
+    assert e.price == 0.65 and e.qty == 1.0
+    assert e.note == "SPIN OFF TKA -> TKMS 20:1"
+    assert e.gives is not None
+    assert e.gives.ticker == "XETR:TKMS"
+    assert e.gives.qty == 6.7 and e.gives.cost == 52.71
+
+
+def test_load_adjustments_split_sets_both_factors() -> None:
+    path = _write_adj({"XETR:NVD": [
+        {"date": "2024-06-10", "price": 0.1, "qty": 10},
+    ]})
+    adj = pinefy.load_adjustments(path)
+    os.unlink(path)
+    assert adj["XETR:NVD"][0].price == 0.1
+    assert adj["XETR:NVD"][0].qty == 10.0
+
+
+def test_load_adjustments_missing_file_returns_empty() -> None:
+    assert pinefy.load_adjustments("/nonexistent/definitely/missing.json") == {}
+
+
+def test_load_adjustments_zero_cost_is_allowed() -> None:
+    path = _write_adj({"A:B": [{
+        "date": "2025-01-02",
+        "gives": {"ticker": "C:D", "qty": 1.0, "cost": 0},
+    }]})
+    adj = pinefy.load_adjustments(path)
+    os.unlink(path)
+    assert adj["A:B"][0].gives is not None
+    assert adj["A:B"][0].gives.cost == 0.0
+
+
+def test_load_adjustments_rejects_bad_date() -> None:
+    assert "date" in _adj_error({"A:B": [{"date": "20-10-2025"}]})
+    assert "date" in _adj_error({"A:B": [{"date": "2025-13-01"}]})
+    assert "date" in _adj_error({"A:B": [{"date": "2025-1-5"}]})
+    assert "date" in _adj_error({"A:B": [{}]})
+
+
+def test_load_adjustments_rejects_non_positive_factors() -> None:
+    assert "price" in _adj_error({"A:B": [{"date": "2025-01-02", "price": 0}]})
+    assert "qty" in _adj_error({"A:B": [{"date": "2025-01-02", "qty": -1}]})
+
+
+def test_load_adjustments_rejects_unknown_fields() -> None:
+    msg = _adj_error({"A:B": [{"date": "2025-01-02", "prcie": 0.5}]})
+    assert "prcie" in msg
+    msg = _adj_error({"A:B": [{
+        "date": "2025-01-02",
+        "gives": {"ticker": "C:D", "qty": 1, "cost": 1, "extra": 2},
+    }]})
+    assert "extra" in msg
+
+
+def test_load_adjustments_rejects_bad_gives() -> None:
+    assert "ticker" in _adj_error({"A:B": [{
+        "date": "2025-01-02", "gives": {"qty": 1, "cost": 1}}]})
+    assert "cost" in _adj_error({"A:B": [{
+        "date": "2025-01-02",
+        "gives": {"ticker": "C:D", "qty": 1, "cost": -1}}]})
+
+
+def test_load_adjustments_rejects_null_gives_ticker() -> None:
+    # A null hand-edit must not silently become the string "None".
+    msg = _adj_error({"A:B": [{
+        "date": "2025-01-02",
+        "gives": {"ticker": None, "qty": 1, "cost": 1}}]})
+    assert "ticker" in msg
+
+
+def test_load_adjustments_rejects_non_string_note() -> None:
+    msg = _adj_error({"A:B": [{"date": "2025-01-02", "note": 5}]})
+    assert "note" in msg
+
+
+def test_load_adjustments_rejects_malformed_json() -> None:
+    fd, path = tempfile.mkstemp(suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("{not json")
+    try:
+        pinefy.load_adjustments(path)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "JSON" in str(exc)
+    finally:
+        os.unlink(path)
+
+
+def test_load_adjustments_rejects_wrong_shapes() -> None:
+    assert "object" in _adj_error(["not", "a", "dict"])
+    assert "list" in _adj_error({"A:B": {"date": "2025-01-02"}})
+
+
+# --- adjustments: application ----------------------------------------------
+
+def _adj(ymd: int, price: float = 1.0, qty: float = 1.0,
+         gives: "pinefy.Gives | None" = None) -> "pinefy.Adjustment":
+    return pinefy.Adjustment(ymd=ymd, price=price, qty=qty, gives=gives)
+
+
+def test_apply_scales_trades_before_the_ex_date() -> None:
+    adj = {"XETR:TKA": [_adj(20251020, price=0.65)]}
+    priced = [_priced("XETR:TKA", 20250226, True, 134, 7.53)]
+    out = pinefy.apply_adjustments(priced, adj)
+    assert abs(out[0].price - 7.53 * 0.65) < 1e-9
+    assert out[0].qty == 134.0          # spin-off leaves the share count alone
+    assert out[0].ymd == 20250226 and out[0].is_buy is True
+
+
+def test_apply_leaves_the_ex_date_and_later_alone() -> None:
+    adj = {"X:Y": [_adj(20251020, price=0.5)]}
+    priced = [_priced("X:Y", 20251020, True, 1, 100.0),   # on the ex-date
+              _priced("X:Y", 20251021, True, 1, 100.0)]   # after it
+    out = pinefy.apply_adjustments(priced, adj)
+    assert [p.price for p in out] == [100.0, 100.0]
+
+
+def test_apply_scales_quantity_for_a_split() -> None:
+    adj = {"XETR:NVD": [_adj(20240610, price=0.1, qty=10)]}
+    priced = [_priced("XETR:NVD", 20240223, True, 2, 807.86)]
+    out = pinefy.apply_adjustments(priced, adj)
+    assert abs(out[0].price - 80.786) < 1e-9
+    assert abs(out[0].qty - 20.0) < 1e-9
+    # price x qty is preserved: still the cash actually spent
+    assert abs(out[0].price * out[0].qty - 807.86 * 2) < 1e-6
+
+
+def test_apply_compounds_events_regardless_of_order() -> None:
+    early = _adj(20240610, price=0.1, qty=10)
+    late = _adj(20250101, price=0.5, qty=2)
+    trade = [_priced("X:Y", 20240101, True, 3, 100.0)]
+    forward = pinefy.apply_adjustments(trade, {"X:Y": [early, late]})
+    reverse = pinefy.apply_adjustments(trade, {"X:Y": [late, early]})
+    assert abs(forward[0].price - 5.0) < 1e-9
+    assert abs(forward[0].qty - 60.0) < 1e-9
+    assert reverse[0].price == forward[0].price
+    assert reverse[0].qty == forward[0].qty
+
+
+def test_apply_leaves_other_tickers_untouched() -> None:
+    adj = {"X:Y": [_adj(20251020, price=0.5)]}
+    priced = [_priced("A:B", 20250101, True, 10, 20.0)]
+    out = pinefy.apply_adjustments(priced, adj)
+    assert out[0].price == 20.0 and out[0].qty == 10.0
+
+
+def test_apply_with_no_adjustments_is_identity() -> None:
+    priced = [_priced("X:Y", 20250101, True, 10, 20.0)]
+    assert pinefy.apply_adjustments(priced, {}) == priced
+
+
+def test_received_trades_makes_a_buy_on_the_receiving_chart() -> None:
+    gives = pinefy.Gives(ticker="XETR:TKMS", qty=6.7, cost=52.71)
+    adj = {"XETR:TKA": [_adj(20251020, price=0.65, gives=gives)]}
+    out = pinefy.received_trades(adj)
+    assert len(out) == 1
+    assert out[0].ticker == "XETR:TKMS"
+    assert out[0].ymd == 20251020
+    assert out[0].is_buy is True
+    assert out[0].qty == 6.7 and out[0].price == 52.71
+
+
+def test_received_trades_ignores_events_without_a_gives_leg() -> None:
+    assert pinefy.received_trades({"X:Y": [_adj(20251020, price=0.5)]}) == []
+
+
+def test_received_leg_is_not_scaled_by_its_own_event() -> None:
+    gives = pinefy.Gives(ticker="XETR:TKMS", qty=6.7, cost=52.71)
+    adj = {"XETR:TKA": [_adj(20251020, price=0.65, gives=gives)]}
+    out = pinefy.apply_adjustments(pinefy.received_trades(adj), adj)
+    assert out[0].price == 52.71 and out[0].qty == 6.7
+
+
+def test_received_leg_is_scaled_by_a_later_event_on_its_own_chart() -> None:
+    gives = pinefy.Gives(ticker="C:D", qty=10.0, cost=50.0)
+    adj = {
+        "A:B": [_adj(20250101, price=0.5, gives=gives)],
+        "C:D": [_adj(20260101, price=0.25, qty=4)],   # later split on the child
+    }
+    out = pinefy.apply_adjustments(pinefy.received_trades(adj), adj)
+    assert abs(out[0].price - 12.5) < 1e-9
+    assert abs(out[0].qty - 40.0) < 1e-9
+
+
+# --- corporate action rows -------------------------------------------------
+
+def test_read_corporate_actions_collects_the_four_types() -> None:
+    path = _write_utf16(_csv(
+        _row(Tapahtumatyyppi="SPLIT AP JÄTTÖ", ISIN="US67066G1040",
+             Kauppapäivä="2024-06-10", Arvopaperi="NVIDIA",
+             Tapahtumateksti="Split 1 NVDA -> 10 NVDA"),
+        _row(Tapahtumatyyppi="OSINKO AP JÄTTÖ", ISIN="DE000TKMS001",
+             Kauppapäivä="2025-10-20", Arvopaperi="TKMS AG + Co KGaA",
+             Tapahtumateksti="SPIN OFF TKA -> TKMS 20 : 1"),
+        _row(Tapahtumatyyppi="RAHASTOANTI AP JÄTTÖ", ISIN="FI4000603105",
+             Kauppapäivä="2026-06-01", Arvopaperi="Reaktor Group",
+             Tapahtumateksti="REAKTOR BONUS ISSUE 1:15"),
+    ))
+    actions = pinefy.read_corporate_actions(path)
+    os.unlink(path)
+    assert {a.isin for a in actions} == {
+        "US67066G1040", "DE000TKMS001", "FI4000603105"}
+    by_isin = {a.isin: a for a in actions}
+    assert by_isin["DE000TKMS001"].ymd == 20251020
+    assert by_isin["DE000TKMS001"].name == "TKMS AG + Co KGaA"
+    assert by_isin["DE000TKMS001"].text == "SPIN OFF TKA -> TKMS 20 : 1"
+
+
+def test_read_corporate_actions_dedupes_the_paired_split_rows() -> None:
+    # A split is booked twice: shares out, shares in. One event, one warning.
+    path = _write_utf16(_csv(
+        _row(Tapahtumatyyppi="SPLIT AP JÄTTÖ", ISIN="US88160R1014",
+             Kauppapäivä="2022-08-25", Määrä="3",
+             Tapahtumateksti="FORWARD SPLIT TSLA 1 -> 3"),
+        _row(Tapahtumatyyppi="SPLIT AP OTTO", ISIN="US88160R1014",
+             Kauppapäivä="2022-08-25", Määrä="1",
+             Tapahtumateksti="FORWARD SPLIT TSLA 1 -> 3"),
+    ))
+    actions = pinefy.read_corporate_actions(path)
+    os.unlink(path)
+    assert len(actions) == 1
+    assert actions[0].text == "FORWARD SPLIT TSLA 1 -> 3"
+
+
+def test_read_corporate_actions_ignores_trades_and_cash_rows() -> None:
+    path = _write_utf16(_csv(
+        _row(Tapahtumatyyppi="OSTO"),
+        _row(Tapahtumatyyppi="MYYNTI"),
+        _row(Tapahtumatyyppi="OSINKO"),
+        _row(Tapahtumatyyppi="TALLETUS"),
+        _row(Tapahtumatyyppi="DESIM. ULOSKIRJ. KÄT",
+             Tapahtumateksti="FRACTIONAL ADJUSTMENT"),
+    ))
+    actions = pinefy.read_corporate_actions(path)
+    os.unlink(path)
+    assert actions == []
+
+
+def test_read_corporate_actions_keeps_same_isin_on_different_dates() -> None:
+    path = _write_utf16(_csv(
+        _row(Tapahtumatyyppi="SPLIT AP JÄTTÖ", Kauppapäivä="2022-08-25"),
+        _row(Tapahtumatyyppi="SPLIT AP JÄTTÖ", Kauppapäivä="2024-06-10"),
+    ))
+    actions = pinefy.read_corporate_actions(path)
+    os.unlink(path)
+    assert sorted(a.ymd for a in actions) == [20220825, 20240610]
+
+
+# --- corporate action warning ----------------------------------------------
+
+def _action(isin: str, ymd: int, name: str = "Thing",
+            text: str = "EVENT") -> "pinefy.CorporateAction":
+    return pinefy.CorporateAction(isin=isin, ymd=ymd, name=name, text=text)
+
+
+def _warn(actions: list, cache: dict, adj: dict) -> str:
+    """Capture what report_unadjusted writes to stderr."""
+    buf = io.StringIO()
+    real, sys.stderr = sys.stderr, buf
+    try:
+        pinefy.report_unadjusted(actions, cache, adj)
+    finally:
+        sys.stderr = real
+    return buf.getvalue()
+
+
+def test_warns_about_an_unconfigured_action() -> None:
+    out = _warn([_action("US67066G1040", 20240610,
+                         text="Split 1 NVDA -> 10 NVDA")],
+                {"US67066G1040": "XETR:NVD"}, {})
+    assert "XETR:NVD" in out
+    assert "2024-06-10" in out
+    assert "Split 1 NVDA -> 10 NVDA" in out
+
+
+def test_no_warning_when_the_ticker_itself_is_configured() -> None:
+    adj = {"XETR:NVD": [pinefy.Adjustment(ymd=20240610, price=0.1, qty=10)]}
+    out = _warn([_action("US67066G1040", 20240610)],
+                {"US67066G1040": "XETR:NVD"}, adj)
+    assert out == ""
+
+
+def test_parent_gives_leg_acknowledges_the_child_row() -> None:
+    # The spin-off is booked against TKMS, but the entry lives on TKA.
+    gives = pinefy.Gives(ticker="XETR:TKMS", qty=6.7, cost=52.71)
+    adj = {"XETR:TKA": [pinefy.Adjustment(ymd=20251020, price=0.65,
+                                          gives=gives)]}
+    out = _warn([_action("DE000TKMS001", 20251020)],
+                {"DE000TKMS001": "XETR:TKMS"}, adj)
+    assert out == ""
+
+
+def test_empty_entry_acknowledges_without_adjusting() -> None:
+    adj = {"XETR:TKMS": [pinefy.Adjustment(ymd=20251020)]}
+    out = _warn([_action("DE000TKMS001", 20251020)],
+                {"DE000TKMS001": "XETR:TKMS"}, adj)
+    assert out == ""
+
+
+def test_entry_on_a_different_date_does_not_acknowledge() -> None:
+    adj = {"XETR:NVD": [pinefy.Adjustment(ymd=20210101, price=0.5)]}
+    out = _warn([_action("US67066G1040", 20240610)],
+                {"US67066G1040": "XETR:NVD"}, adj)
+    assert "XETR:NVD" in out
+
+
+def test_isin_known_to_have_no_listing_is_silent() -> None:
+    out = _warn([_action("FI0008804463", 20240610)],
+                {"FI0008804463": None}, {})
+    assert out == ""
+
+
+def test_isin_absent_from_the_cache_is_reported_by_isin_and_name() -> None:
+    out = _warn([_action("US83444M1018", 20240329, name="Solventum")],
+                {}, {})
+    assert "US83444M1018" in out
+    assert "Solventum" in out
+
+
+def test_no_warning_block_when_everything_is_configured() -> None:
+    assert _warn([], {}, {}) == ""
+
+
+# --- adjustments: CLI wiring -----------------------------------------------
+
+def test_unresolved_report_omits_untraded_corporate_action_isins(capsys) -> None:
+    # Solventum never traded — it only appears via a spin-off row — so it
+    # has nothing "omitted"; it must stay out of the Unresolved list while
+    # still showing up in the corporate-action warning.
+    nordnet = _write_utf16(_csv(
+        _row(),
+        _row(Tapahtumatyyppi="OSINKO AP JÄTTÖ", ISIN="US83444M1018",
+             Kauppapäivä="2024-03-29", Arvopaperi="Solventum",
+             Tapahtumateksti="SPIN OFF MMM -> SOLV"),
+    ))
+    cache = _write_adj({"FI4000603105": "OMXHEX:REAKTOR"})
+    fd, out = tempfile.mkstemp(suffix=".pine")
+    os.close(fd)
+    try:
+        assert pinefy.main(["--nordnet", nordnet, "--no-network",
+                            "--cache", cache, "--output", out]) == 0
+        captured = capsys.readouterr()
+    finally:
+        for path in (nordnet, cache, out):
+            os.unlink(path)
+    assert "US83444M1018" not in captured.out
+    assert "US83444M1018" in captured.err
+    assert "Solventum" in captured.err
+
+
+def test_adjustment_summary_reports_counts_and_factors() -> None:
+    adj = {
+        "XETR:NVD": [pinefy.Adjustment(ymd=20240610, price=0.1, qty=10)],
+        "XETR:TKA": [pinefy.Adjustment(ymd=20251020, price=0.65)],
+    }
+    priced = [
+        _priced("XETR:NVD", 20240223, True, 2, 807.86),    # before -> counted
+        _priced("XETR:NVD", 20250404, False, 17, 97.87),   # after -> not
+        _priced("XETR:TKA", 20250226, True, 134, 7.53),    # before -> counted
+    ]
+    lines = pinefy.adjustment_summary(priced, adj, [])
+    assert "Adjusted 1 trade(s) on XETR:NVD (x0.1 price, x10 qty)." in lines
+    assert "Adjusted 1 trade(s) on XETR:TKA (x0.65 price)." in lines
+
+
+def test_adjustment_summary_reports_received_legs() -> None:
+    received = [_priced("XETR:TKMS", 20251020, True, 6.7, 52.71)]
+    lines = pinefy.adjustment_summary(received, {}, received)
+    assert "Added 1 trade(s) from corporate actions: XETR:TKMS." in lines
+
+
+def test_adjustment_summary_is_silent_when_nothing_applies() -> None:
+    adj = {"XETR:NVD": [pinefy.Adjustment(ymd=20240610, price=0.1)]}
+    priced = [_priced("XETR:NVD", 20250404, False, 17, 97.87)]
+    assert pinefy.adjustment_summary(priced, adj, []) == []
+
+
+def test_adjustment_summary_ignores_an_acknowledgement_only_entry() -> None:
+    # An event with no price/qty/gives is the documented "reviewed, nothing
+    # to adjust" idiom; apply_adjustments leaves such trades untouched, so
+    # they must not be reported as adjusted.
+    adj = {"XETR:TKMS": [pinefy.Adjustment(ymd=20251020)]}
+    priced = [_priced("XETR:TKMS", 20250101, True, 10, 5.0)]
+    assert pinefy.adjustment_summary(priced, adj, []) == []
+
+
+def test_cli_errors_on_missing_given_adjustments_file() -> None:
+    nordnet = _write_utf16(_csv(_row()))
+    try:
+        _expect_exit(["--nordnet", nordnet, "--no-network",
+                      "--adjustments", "/nonexistent/missing.json"])
+    finally:
+        os.unlink(nordnet)
+
+
+def test_cli_errors_on_a_malformed_adjustments_file() -> None:
+    nordnet = _write_utf16(_csv(_row()))
+    bad = _write_adj({"A:B": [{"date": "not-a-date"}]})
+    try:
+        _expect_exit(["--nordnet", nordnet, "--no-network",
+                      "--adjustments", bad])
+    finally:
+        os.unlink(nordnet)
+        os.unlink(bad)
+
+
+def test_end_to_end_adjusts_the_embedded_pine_data() -> None:
+    nordnet = _write_utf16(_csv(_row()))          # 1000 @ 7,74 on 2026-01-02
+    cache = _write_adj({"FI4000603105": "OMXHEX:REAKTOR"})
+    adjustments = _write_adj({"OMXHEX:REAKTOR": [
+        {"date": "2026-06-01", "price": 0.5, "qty": 2},
+    ]})
+    fd, out = tempfile.mkstemp(suffix=".pine")
+    os.close(fd)
+    try:
+        assert pinefy.main(["--nordnet", nordnet, "--no-network",
+                            "--cache", cache, "--adjustments", adjustments,
+                            "--output", out]) == 0
+        with open(out, encoding="utf-8") as f:
+            src = f.read()
+    finally:
+        for path in (nordnet, cache, adjustments, out):
+            os.unlink(path)
+    # qty 1000 x 2 = 2000; price 7.74 x 0.5 = 3.87; pv = 3.87 x 2000 = 7740
+    assert '_toFloats("2000.0")' in src
+    assert '_toFloats("7740.0")' in src
