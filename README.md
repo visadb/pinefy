@@ -23,7 +23,8 @@ Give either or both; a source is included only when its argument is passed.
 - **Crypto ledger** (`--crypto`, requires `--rates`): EUR↔{BTC,ETH,SOL}
   conversions, each shown on the Kraken EUR chart at its EUR price and on the
   Binance USDT chart at `EUR price × (USD per EUR)` from the `--rates` daily
-  series (as-of-previous lookup).
+  series (as-of-previous lookup). Partial fills of one order are bundled by
+  minute, and orders under `--min-crypto-eur` (default 100) are dropped as dust.
 
 ## Usage
 
@@ -42,8 +43,9 @@ Then paste `trades.pine` (default output) into TradingView's Pine editor and add
 it to a chart. Adjust the **Marker half-width (bars)** input to taste.
 
 Other flags: `--no-network` (use only the cache), `--refresh` (re-resolve all
-ISINs), `--insecure` (TLS-intercepting proxies), `--adjustments`, `--output`,
-`--cache`.
+ISINs), `--insecure` (TLS-intercepting proxies), `--min-crypto-eur` (crypto dust
+threshold in EUR, default 100; `0` keeps everything), `--adjustments`,
+`--output`, `--cache`.
 
 ## Input file formats
 
@@ -94,9 +96,26 @@ or SOL**:
   `vastaanotettu / maksettu`; volume = the coin amount.
 
 Everything else is ignored: non-`CONVERSION` rows, other coins, and
-crypto↔crypto or USD/USDT conversions. Rows whose `kuvaus` contains
-`(siirtokulu)` are skipped as transfer-fee dust. Numbers use a `.` decimal
-separator (e.g. `1.05479099`).
+crypto↔crypto or USD/USDT conversions. Numbers use a `.` decimal separator
+(e.g. `1.05479099`).
+
+#### Bundling and the dust threshold
+
+Exchanges book one order as several partial fills seconds apart, so a single
+order can arrive as a dozen tiny rows. Conversions sharing a **minute, coin and
+side** are therefore merged into one order — priced at its volume-weighted
+average — before anything is filtered. Buys and sells stay apart: they are
+opposite orders, and netting them would distort both the price and the drop
+decision.
+
+Orders worth less than `--min-crypto-eur` (**default 100**) are then dropped as
+dust: network transfer fees, exchange inactivity fees, forgotten refunds and
+similar noise that would otherwise draw a marker indistinguishable from a real
+trade. The comparison uses the EUR leg exactly as booked, so an order worth
+exactly the threshold is kept. Pass `--min-crypto-eur 0` to keep everything.
+
+Bundling only decides what survives — it does not move markers. A day bucket
+already sums `qty` and `price × qty`, and a bundle sums to the same.
 
 Example (header + one buy, one sell):
 

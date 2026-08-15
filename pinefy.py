@@ -10,7 +10,9 @@ only when its argument is given:
 * Crypto EUR<->{BTC,ETH,SOL} conversions (``--crypto``) — each shown on the
   Kraken EUR chart at its EUR price and on the Binance USDT chart at
   ``EUR price * (USD per EUR)`` using the ``--rates`` series (required with
-  ``--crypto``).
+  ``--crypto``). Conversions filled in the same minute on the same coin and
+  side are bundled into one order, and orders worth less than
+  ``--min-crypto-eur`` (default 100) are dropped as dust.
 
 The script draws one marker per candle per side at the volume-weighted average
 price: green for buys, red for sells, with the summed volume labelled below
@@ -21,7 +23,7 @@ Usage:
     python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
     python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
     # flags: --no-network (cache only), --refresh, --insecure, --output,
-    #        --cache, --adjustments
+    #        --cache, --adjustments, --min-crypto-eur
 
 The ISIN -> ticker cache lives in ``.pinefy_ticker_cache.json``. Hand-edited
 mappings always win and are never overwritten; a ``null`` value marks an ISIN
@@ -53,6 +55,12 @@ from typing import Dict, List, Optional, Tuple
 DEFAULT_OUTPUT = "trades.pine"
 DEFAULT_CACHE = ".pinefy_ticker_cache.json"
 DEFAULT_ADJUSTMENTS = ".pinefy_adjustments.json"
+
+# Crypto orders worth less than this in EUR are dropped: network fees,
+# exchange inactivity fees and other dust that would otherwise draw a marker
+# indistinguishable from a real trade. Applied after partial fills are bundled
+# back into orders, so it judges orders rather than individual fills.
+DEFAULT_MIN_CRYPTO_EUR = 100.0
 
 BUY = "OSTO"
 SELL = "MYYNTI"
@@ -118,12 +126,19 @@ class CorporateAction:
 
 @dataclass
 class CryptoTrade:
-    """A EUR<->crypto conversion; price is EUR per coin."""
+    """A EUR<->crypto conversion; price is EUR per coin.
+
+    ``eur_value`` is the EUR leg exactly as the ledger books it — not
+    ``qty * eur_price``, whose rounding could flip a conversion sitting on the
+    dust threshold. ``minute`` is the execution timestamp truncated to the
+    minute, the key that groups partial fills back into one order."""
     coin: str
     ymd: int
     is_buy: bool
     qty: float        # coin amount
     eur_price: float  # EUR per coin
+    eur_value: float  # EUR leg of the conversion
+    minute: str       # 'YYYY-MM-DD HH:MM' (UTC)
 
 
 @dataclass
@@ -659,9 +674,6 @@ def parse_crypto_trades(path: str) -> List[CryptoTrade]:
         for row in csv.DictReader(f):
             if (row.get("tyyppi") or "").strip() != "CONVERSION":
                 continue
-            # Skip transfer-fee dust (e.g. "... talteen (siirtokulu)").
-            if "(siirtokulu)" in (row.get("kuvaus") or ""):
-                continue
             paid_cur = (row.get("valuutta (maksettu)") or "").strip()
             recv_cur = (row.get("valuutta (vastaanotettu)") or "").strip()
             if paid_cur == "EUR" and recv_cur in CRYPTO_TICKERS:
@@ -675,14 +687,55 @@ def parse_crypto_trades(path: str) -> List[CryptoTrade]:
             try:
                 eur = _to_float(eur_raw)
                 coin_amt = _to_float(coin_raw)
-                ymd = _to_ymd(row["aika (UTC)"][:10])
+                when = row["aika (UTC)"]
+                ymd = _to_ymd(when[:10])
             except (KeyError, ValueError):
                 continue
             if coin_amt <= 0:
                 continue
             trades.append(CryptoTrade(coin=coin, ymd=ymd, is_buy=is_buy,
-                                      qty=coin_amt, eur_price=eur / coin_amt))
+                                      qty=coin_amt, eur_price=eur / coin_amt,
+                                      eur_value=eur, minute=when[:16]))
     return trades
+
+
+def bundle_crypto_trades(trades: List[CryptoTrade]) -> List[CryptoTrade]:
+    """Merge conversions filled in the same minute on the same coin and side.
+
+    Exchanges book one order as several partial fills seconds apart, so a
+    single order can arrive as a dozen tiny rows. Grouping them back together
+    is what makes the EUR threshold judge orders rather than fills.
+
+    Buys and sells stay apart: they are opposite orders, and netting them would
+    distort both the merged price and the drop decision. The merged price is
+    the order's volume-weighted average. Markers are unaffected — a day bucket
+    already sums ``qty`` and ``price * qty``, and a bundle sums to the same.
+    """
+    merged: Dict[Tuple[str, str, bool], CryptoTrade] = {}
+    for t in trades:
+        key = (t.minute, t.coin, t.is_buy)
+        first = merged.get(key)
+        if first is None:
+            merged[key] = CryptoTrade(**vars(t))
+            continue
+        first.qty += t.qty
+        first.eur_value += t.eur_value
+        first.eur_price = first.eur_value / first.qty
+    return list(merged.values())
+
+
+def drop_crypto_dust(trades: List[CryptoTrade],
+                     min_eur: float) -> Tuple[List[CryptoTrade], int]:
+    """Split off conversions worth less than ``min_eur``, returning the ones
+    kept and how many were dropped.
+
+    The comparison is on the EUR leg as booked, so a trade worth exactly the
+    threshold is kept. A non-positive ``min_eur`` disables the filter.
+    """
+    if min_eur <= 0:
+        return trades, 0
+    kept = [t for t in trades if t.eur_value >= min_eur]
+    return kept, len(trades) - len(kept)
 
 
 def crypto_priced_trades(cryptos: List[CryptoTrade],
@@ -936,10 +989,16 @@ def _stock_priced(args: argparse.Namespace,
 
 
 def _crypto_priced(args: argparse.Namespace) -> List[PricedTrade]:
-    """Read crypto conversions from --crypto and fan out to EUR/USDT
-    tickers using the --rates series."""
+    """Read crypto conversions from --crypto, bundle partial fills into
+    orders, drop dust, and fan out to EUR/USDT tickers using --rates."""
     cryptos = parse_crypto_trades(args.crypto)
     print(f"Read {len(cryptos)} EUR<->crypto trade(s) from {args.crypto}.")
+    cryptos = bundle_crypto_trades(cryptos)
+    print(f"  bundled into {len(cryptos)} order(s) by minute.")
+    cryptos, dropped = drop_crypto_dust(cryptos, args.min_crypto_eur)
+    if dropped:
+        print(f"  dropped {dropped} order(s) under "
+              f"{args.min_crypto_eur:.2f} EUR.")
     rates = load_rates(args.rates)
     priced = crypto_priced_trades(cryptos, rates)
     n_usdt = sum(1 for p in priced if p.ticker.startswith("BINANCE:"))
@@ -956,6 +1015,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "omitted if not given; requires --rates)")
     ap.add_argument("--rates",
                     help="USD-per-EUR daily CSV; required with --crypto")
+    ap.add_argument("--min-crypto-eur", type=float,
+                    default=DEFAULT_MIN_CRYPTO_EUR,
+                    help=f"drop crypto orders worth less than this many EUR "
+                         f"at the time of the trade (default: "
+                         f"{DEFAULT_MIN_CRYPTO_EUR:g}; 0 keeps everything)")
     ap.add_argument("--output", default=DEFAULT_OUTPUT, help="Pine script path")
     ap.add_argument("--cache", default=DEFAULT_CACHE, help="ISIN->ticker cache")
     ap.add_argument("--adjustments",
@@ -973,6 +1037,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("nothing to do: give --nordnet and/or --crypto")
     if args.crypto and not args.rates:
         ap.error("--rates is required when --crypto is given")
+    if args.min_crypto_eur < 0:
+        ap.error("--min-crypto-eur must be >= 0")
     for flag, path in (("--nordnet", args.nordnet),
                        ("--crypto", args.crypto),
                        ("--rates", args.rates),

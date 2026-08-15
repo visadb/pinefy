@@ -342,7 +342,9 @@ def test_parse_crypto_buy() -> None:
     assert c.ymd == 20260615
 
 
-def test_parse_crypto_excludes_siirtokulu_dust() -> None:
+def test_parse_crypto_includes_siirtokulu_rows() -> None:
+    """Transfer fees are no longer special-cased on their description; the
+    EUR-value threshold removes them along with every other dust row."""
     path = _crypto_csv(
         _crow("CONVERSION", "0.0005", "BTC", "0.12", "EUR",
               desc="Eka Kraken-osto talteen (siirtokulu)"),
@@ -350,7 +352,16 @@ def test_parse_crypto_excludes_siirtokulu_dust() -> None:
     )
     trades = pinefy.parse_crypto_trades(path)
     os.unlink(path)
-    assert [t.coin for t in trades] == ["SOL"]
+    assert [t.coin for t in trades] == ["BTC", "SOL"]
+
+
+def test_parse_crypto_records_eur_value_and_minute() -> None:
+    path = _crypto_csv(_crow("CONVERSION", "2.0", "ETH", "5000.0", "EUR",
+                             when="2026-06-15 08:03:47+00:00"))
+    trades = pinefy.parse_crypto_trades(path)
+    os.unlink(path)
+    assert trades[0].eur_value == 5000.0
+    assert trades[0].minute == "2026-06-15 08:03"
 
 
 def test_parse_crypto_sell() -> None:
@@ -382,11 +393,169 @@ def test_parse_crypto_keeps_dust() -> None:
     assert len(trades) == 1 and trades[0].qty == 0.0005
 
 
+# --- crypto: bundling into orders ------------------------------------------
+
+def _ct(eur: float, qty: float, *, coin: str = "BTC", is_buy: bool = False,
+        minute: str = "2026-06-15 08:03", ymd: int = 20260615
+        ) -> "pinefy.CryptoTrade":
+    return pinefy.CryptoTrade(coin=coin, ymd=ymd, is_buy=is_buy, qty=qty,
+                              eur_price=eur / qty, eur_value=eur,
+                              minute=minute)
+
+
+def test_bundle_merges_same_minute_coin_and_side() -> None:
+    bundles = pinefy.bundle_crypto_trades([_ct(6.0, 0.0001), _ct(6.0, 0.0002)])
+    assert len(bundles) == 1
+    assert bundles[0].eur_value == 12.0
+    assert abs(bundles[0].qty - 0.0003) < 1e-12
+
+
+def test_bundle_prices_the_order_at_its_vwap() -> None:
+    # 10 EUR for 1 coin + 30 EUR for 1 coin -> 40 EUR for 2 coins = 20/coin.
+    bundles = pinefy.bundle_crypto_trades([_ct(10.0, 1.0), _ct(30.0, 1.0)])
+    assert bundles[0].eur_price == 20.0
+
+
+def test_bundle_keeps_opposite_sides_apart() -> None:
+    bundles = pinefy.bundle_crypto_trades([_ct(6.0, 1.0, is_buy=True),
+                                           _ct(6.0, 1.0, is_buy=False)])
+    assert len(bundles) == 2
+
+
+def test_bundle_keeps_different_minutes_and_coins_apart() -> None:
+    bundles = pinefy.bundle_crypto_trades([
+        _ct(6.0, 1.0, minute="2026-06-15 08:03"),
+        _ct(6.0, 1.0, minute="2026-06-15 08:04"),
+        _ct(6.0, 1.0, coin="ETH"),
+    ])
+    assert len(bundles) == 3
+
+
+# --- crypto: dust threshold ------------------------------------------------
+
+def test_drop_dust_removes_bundles_below_threshold() -> None:
+    kept, dropped = pinefy.drop_crypto_dust([_ct(9.99, 1.0), _ct(50.0, 1.0)],
+                                            20.0)
+    assert dropped == 1
+    assert [t.eur_value for t in kept] == [50.0]
+
+
+def test_drop_dust_keeps_a_bundle_exactly_at_the_threshold() -> None:
+    kept, dropped = pinefy.drop_crypto_dust([_ct(20.0, 1.0)], 20.0)
+    assert dropped == 0 and len(kept) == 1
+
+
+def test_drop_dust_removes_small_buys_as_well_as_sells() -> None:
+    kept, dropped = pinefy.drop_crypto_dust([_ct(1.0, 1.0, is_buy=True),
+                                             _ct(1.0, 1.0, is_buy=False)], 20.0)
+    assert dropped == 2 and kept == []
+
+
+def test_drop_dust_disabled_by_zero_threshold() -> None:
+    trades = [_ct(0.01, 1.0)]
+    kept, dropped = pinefy.drop_crypto_dust(trades, 0.0)
+    assert dropped == 0 and kept == trades
+
+
+def _rates_csv() -> str:
+    fd, path = tempfile.mkstemp(suffix=".csv")
+    with os.fdopen(fd, "w", encoding="utf-8-sig") as f:
+        f.write('"Date","Value"\n"06/15/2026",1.2\n')
+    return path
+
+
+def test_default_crypto_threshold_is_100_eur() -> None:
+    """Pins the shipped default on its own, so the end-to-end test below can
+    pass an explicit threshold and stay readable when the default moves."""
+    assert pinefy.DEFAULT_MIN_CRYPTO_EUR == 100.0
+
+
+def test_cli_uses_the_default_threshold_when_flag_omitted(capsys) -> None:
+    crypto = _crypto_csv(_crow("CONVERSION", "0.0002", "BTC", "50.0", "EUR"))
+    rates = _rates_csv()
+    fd, out = tempfile.mkstemp(suffix=".pine")
+    os.close(fd)
+    try:
+        assert pinefy.main(["--crypto", crypto, "--rates", rates,
+                            "--output", out]) == 0
+        captured = capsys.readouterr()
+    finally:
+        for path in (crypto, rates, out):
+            os.unlink(path)
+    assert "dropped 1 order(s) under 100.00 EUR" in captured.out
+
+
+def test_cli_bundles_by_minute_then_drops_dust(capsys) -> None:
+    """End to end: three fills of one order survive together, a lone dust
+    sell does not."""
+    crypto = _crypto_csv(
+        # One 24 EUR order, booked as three fills seconds apart -> kept.
+        _crow("CONVERSION", "0.0001", "BTC", "8.0", "EUR",
+              when="2026-06-15 08:03:01+00:00"),
+        _crow("CONVERSION", "0.0001", "BTC", "8.0", "EUR",
+              when="2026-06-15 08:03:29+00:00"),
+        _crow("CONVERSION", "0.0001", "BTC", "8.0", "EUR",
+              when="2026-06-15 08:03:58+00:00"),
+        # A standalone inactivity fee -> dropped.
+        _crow("CONVERSION", "0.00012", "BTC", "3.67", "EUR",
+              when="2026-06-15 14:29:39+00:00", desc="HitBTC inactivity fee"),
+    )
+    rates = _rates_csv()
+    fd, out = tempfile.mkstemp(suffix=".pine")
+    os.close(fd)
+    try:
+        assert pinefy.main(["--crypto", crypto, "--rates", rates,
+                            "--min-crypto-eur", "20", "--output", out]) == 0
+        captured = capsys.readouterr()
+    finally:
+        for path in (crypto, rates, out):
+            os.unlink(path)
+    assert "4 EUR<->crypto trade(s)" in captured.out
+    assert "bundled into 2 order(s)" in captured.out
+    assert "dropped 1 order(s) under 20.00 EUR" in captured.out
+
+
+def test_cli_min_crypto_eur_zero_keeps_everything(capsys) -> None:
+    crypto = _crypto_csv(
+        _crow("CONVERSION", "0.00012", "BTC", "3.67", "EUR",
+              when="2026-06-15 14:29:39+00:00"))
+    rates = _rates_csv()
+    fd, out = tempfile.mkstemp(suffix=".pine")
+    os.close(fd)
+    try:
+        assert pinefy.main(["--crypto", crypto, "--rates", rates,
+                            "--min-crypto-eur", "0", "--output", out]) == 0
+        captured = capsys.readouterr()
+    finally:
+        for path in (crypto, rates, out):
+            os.unlink(path)
+    assert "dropped" not in captured.out
+
+
+def test_cli_rejects_negative_min_crypto_eur(capsys) -> None:
+    _expect_exit(["--crypto", "x.csv", "--rates", "y.csv",
+                  "--min-crypto-eur", "-1"])
+    # Assert on the message, so this cannot pass merely because argparse
+    # rejected an unrecognised flag.
+    assert "--min-crypto-eur must be >= 0" in capsys.readouterr().err
+
+
+def test_bundling_rescues_slices_of_one_larger_order() -> None:
+    """Three fills of one order clear the threshold together, though each
+    would be dropped on its own."""
+    slices = [_ct(8.0, 1.0), _ct(8.0, 1.0), _ct(8.0, 1.0)]
+    kept, dropped = pinefy.drop_crypto_dust(
+        pinefy.bundle_crypto_trades(slices), 20.0)
+    assert dropped == 0
+    assert [t.eur_value for t in kept] == [24.0]
+
+
 # --- crypto: two-ticker fan-out --------------------------------------------
 
 def test_crypto_priced_trades_fans_out_to_eur_and_usdt() -> None:
     c = pinefy.CryptoTrade(coin="BTC", ymd=20260615, is_buy=True,
-                           qty=1.0, eur_price=100000.0)
+                           qty=1.0, eur_price=100000.0, eur_value=100000.0,
+                           minute="2026-06-15 08:00")
     priced = pinefy.crypto_priced_trades([c], _rates())
     by = {p.ticker: p for p in priced}
     assert by["KRAKEN:BTCEUR"].price == 100000.0
@@ -397,7 +566,8 @@ def test_crypto_priced_trades_fans_out_to_eur_and_usdt() -> None:
 
 def test_crypto_priced_trades_skips_usdt_without_rate() -> None:
     c = pinefy.CryptoTrade(coin="ETH", ymd=20200101, is_buy=False,
-                           qty=2.0, eur_price=1000.0)
+                           qty=2.0, eur_price=1000.0, eur_value=2000.0,
+                           minute="2020-01-01 00:00")
     priced = pinefy.crypto_priced_trades([c], _rates())
     assert [p.ticker for p in priced] == ["KRAKEN:ETHEUR"]
 
