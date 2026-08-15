@@ -80,6 +80,13 @@ CRYPTO_TICKERS = {
     "SOL": ("KRAKEN:SOLEUR", "BINANCE:SOLUSDT"),
 }
 
+# Extra tickerids that reuse another ticker's markers, folded into the same
+# guard (cheaper than emitting the day buckets twice). The Binance USDT charts
+# have the deepest volume but only a short history, so their markers are shown
+# on the matching Coinbase USD chart as well.
+TICKER_ALIASES = {usdt: (f"COINBASE:{coin}USD",)
+                  for coin, (_eur, usdt) in CRYPTO_TICKERS.items()}
+
 # TradingView exchange codes in the user's chosen priority order.
 EXCHANGE_PRIORITY = ("XETR", "OMXHEX", "NYSE", "NASDAQ", "CBOE")
 
@@ -785,8 +792,10 @@ def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     buy_pv = [_num(by_day[d].buy_pv) for d in days]
     sell_q = [_num(by_day[d].sell_qty) for d in days]
     sell_pv = [_num(by_day[d].sell_pv) for d in days]
-    guard = (f'syminfo.tickerid == "{ticker}" or '
-             f'syminfo.ticker == "{symbol}"')
+    tickerids = (ticker,) + TICKER_ALIASES.get(ticker, ())
+    matches = [f'syminfo.tickerid == "{t}"' for t in tickerids]
+    matches.append(f'syminfo.ticker == "{symbol}"')
+    guard = " or ".join(matches)
     lines = [
         f"if barstate.isfirst and ({guard})",
         _pine_array("gYmd", ymds, "int"),

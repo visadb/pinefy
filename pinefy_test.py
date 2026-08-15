@@ -580,6 +580,11 @@ def test_generate_pine_includes_crypto_guards_and_format() -> None:
     src = pinefy.generate_pine(pinefy.aggregate(priced))
     assert 'syminfo.tickerid == "KRAKEN:BTCEUR"' in src
     assert 'syminfo.tickerid == "BINANCE:BTCUSDT"' in src
+    # the USDT markers show on the Coinbase USD chart too, via the same guard
+    assert ('if barstate.isfirst and (syminfo.tickerid == "BINANCE:BTCUSDT" or '
+            'syminfo.tickerid == "COINBASE:BTCUSD" or '
+            'syminfo.ticker == "BTCUSDT")') in src
+    assert src.count('gYmd := _toInts') == 2
     # adaptive decimal formatting for the volume label
     assert 'str.tostring(qty, "#.####")' in src
 
