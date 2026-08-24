@@ -7,33 +7,21 @@ only when its argument is given:
 
 * Nordnet stock/ETF trades (``--nordnet``) — each instrument's ISIN is resolved
   to a TradingView ticker (cached, editable).
-* Crypto conversions (``--crypto``, requires ``--eur-usd-rates``):
+* Crypto EUR<->{BTC,ETH,SOL} conversions (``--crypto``) — each shown on the
+  Kraken EUR chart at its EUR price and on the Binance USDT chart at
+  ``EUR price * (USD per EUR)`` using the ``--rates`` series (required with
+  ``--crypto``). Conversions filled in the same minute on the same coin and
+  side are bundled into one order, and orders worth less than
+  ``--min-crypto-eur`` (default 100) are dropped as dust.
 
-  - EUR<->{BTC,ETH,SOL} — shown on the Kraken EUR chart at its EUR price and
-    on the Binance USDT chart at ``EUR price * (USD per EUR)`` using the
-    ``--eur-usd-rates`` series.
-  - BTC<->alt — shown on the BTC charts at the BTC amount's EUR price from the
-    ``--eur-btc-rates`` series, and on the bare ``ALTBTC`` pair chart at the
-    exact ledger price. A swap of ETH or SOL also marks that coin's own
-    charts. Without ``--eur-btc-rates`` there is no price for the BTC leg, so
-    these are left out of the run and counted in its summary.
-    BTC<->stablecoin rows are skipped: their pair chart does not exist.
-
-  Conversions filled in the same minute between the same pair of currencies
-  are bundled into one order, and orders worth less than ``--min-crypto-eur``
-  (default 100) are dropped as dust.
-
-The script draws one marker per candle per side per counter-currency at the
-volume-weighted average price: green for buys, red for sells, with the summed
-volume labelled below (buys) / above (sells) the candle. A swap's label carries
-a second line naming the coin on the other side — ``<- CUR`` when the charted
-asset was received, ``-> CUR`` when it was paid; a trade against EUR says
-nothing, EUR being the default.
+The script draws one marker per candle per side at the volume-weighted average
+price: green for buys, red for sells, with the summed volume labelled below
+(buys) / above (sells) the candle.
 
 Usage:
     python3 pinefy.py --nordnet events.csv
-    python3 pinefy.py --crypto ledger.csv --eur-usd-rates eurusd.csv \\
-        --eur-btc-rates eurbtc.json
+    python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
+    python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
     # flags: --no-network (cache only), --refresh, --insecure, --output,
     #        --cache, --adjustments, --min-crypto-eur
 
@@ -53,7 +41,6 @@ import bisect
 import csv
 import datetime
 import json
-import math
 import os
 import re
 import shutil
@@ -100,48 +87,6 @@ CRYPTO_TICKERS = {
 TICKER_ALIASES = {usdt: (f"COINBASE:{coin}USD",)
                   for coin, (_eur, usdt) in CRYPTO_TICKERS.items()}
 
-# A BTC<->stablecoin conversion is a EUR/USD trade in disguise: its pair chart
-# (USDTBTC, USDBTC) does not exist anywhere, so the row is skipped rather than
-# emitted as a block no chart will ever match.
-STABLECOINS = frozenset(("USDT", "USDC", "USD", "BUSD", "DAI", "TUSD", "EURT",
-                         "USDP", "FDUSD", "PYUSD", "EURC"))
-
-# Pine's per-chart ceiling on lines and labels (see max_lines_count /
-# max_labels_count in the generated script). Markers past it are dropped by
-# TradingView, oldest first.
-MAX_DRAWINGS = 500
-
-# Marker keys in the generated script pack the counter-currency index into the
-# low digits of the bar index, so a symbol may carry at most this many
-# distinct counter currencies.
-COUNTER_STRIDE = 1000
-
-# Shades a swap marker can take, by counter currency: greens for buys, reds
-# for sells, so a candle carrying several swaps still says which price tick
-# belongs to which label. Trades against EUR keep the plain green / red.
-# Mid-to-dark tones only — the label prints white text on them.
-SWAP_BUY_SHADES = ("#00C853", "#2E7D32", "#00897B", "#7CB342", "#33691E",
-                   "#00BFA5", "#558B2F", "#009688", "#43A047", "#006064",
-                   "#1B5E20", "#4CAF50")
-SWAP_SELL_SHADES = ("#E53935", "#B71C1C", "#C2185B", "#E64A19", "#AD1457",
-                    "#D81B60", "#F4511E", "#880E4F", "#FF3D00", "#C62828",
-                    "#7F0000", "#EF5350")
-SWAP_SHADES = len(SWAP_BUY_SHADES)
-
-# Significant digits kept in the embedded numbers. A marker shows a price and
-# a volume; six digits is more than either can display, and every digit past
-# them is one more token against Pine's script-wide limit (CE10117).
-SIGNIFICANT_DIGITS = 6
-
-# How much embedded data one loader function in the generated script may hold.
-# The data cannot sit in the main body — a hundred-odd symbols of it overruns
-# Pine's main-body size limit (CE10295) — and one function for all of it would
-# be no better, so the loaders are chunked. By bytes rather than by symbol
-# count, because symbols differ by two orders of magnitude: a busy chart is
-# 30 kB of data on its own, a quiet one 200 bytes. A symbol larger than the
-# budget still gets a loader to itself; it cannot be split further.
-LOADER_BUDGET_BYTES = 12000
-
 # TradingView exchange codes in the user's chosen priority order.
 EXCHANGE_PRIORITY = ("XETR", "OMXHEX", "NYSE", "NASDAQ", "CBOE")
 
@@ -187,42 +132,30 @@ class CorporateAction:
 
 
 @dataclass
-class Conversion:
-    """One CONVERSION row — ``paid_qty`` of ``paid_cur`` out, ``recv_qty`` of
-    ``recv_cur`` in — or a bundle of the same-minute fills of one order.
+class CryptoTrade:
+    """A EUR<->crypto conversion; price is EUR per coin.
 
-    ``eur_value`` is what the conversion was worth in EUR: the EUR leg exactly
-    as the ledger books it — not ``qty * price``, whose rounding could flip a
-    conversion sitting on the dust threshold — or, for a BTC<->alt swap with no
-    EUR leg, the BTC amount priced from the EUR/BTC series. ``value_conversions``
-    fills it in; the dust filter and the BTC-chart price both read it.
-
-    ``minute`` is the execution timestamp truncated to the minute, the key that
-    groups partial fills back into one order; ``epoch_ms`` is that same instant
-    in milliseconds, for the intraday EUR/BTC lookup."""
+    ``eur_value`` is the EUR leg exactly as the ledger books it — not
+    ``qty * eur_price``, whose rounding could flip a conversion sitting on the
+    dust threshold. ``minute`` is the execution timestamp truncated to the
+    minute, the key that groups partial fills back into one order."""
+    coin: str
     ymd: int
+    is_buy: bool
+    qty: float        # coin amount
+    eur_price: float  # EUR per coin
+    eur_value: float  # EUR leg of the conversion
     minute: str       # 'YYYY-MM-DD HH:MM' (UTC)
-    epoch_ms: int
-    paid_cur: str
-    paid_qty: float
-    recv_cur: str
-    recv_qty: float
-    eur_value: float = 0.0
 
 
 @dataclass
 class PricedTrade:
-    """Source-agnostic trade already resolved to one TradingView ticker.
-
-    ``counter`` is the currency on the other side of the trade — ``EUR`` or an
-    alt for crypto, empty for stocks. Markers are grouped by it, and it is what
-    the label's second line names."""
+    """Source-agnostic trade already resolved to one TradingView ticker."""
     ticker: str
     ymd: int
     is_buy: bool
     qty: float
     price: float
-    counter: str = ""
 
 
 @dataclass
@@ -243,10 +176,8 @@ class DayBucket:
             self.sell_pv += price * qty
 
 
-# Aggregated shape: {ticker: {(ymd, counter): DayBucket}}. The counter
-# currency is part of the key so a day that sold BTC for both EUR and an alt
-# draws a marker per counterparty rather than one blended average.
-Buckets = Dict[str, Dict[Tuple[int, str], DayBucket]]
+# Aggregated shape: {ticker: {ymd: DayBucket}}
+Buckets = Dict[str, Dict[int, DayBucket]]
 
 
 # --- CSV parsing -----------------------------------------------------------
@@ -467,12 +398,11 @@ def stock_priced_trades(trades: List[Trade],
 
 
 def aggregate(priced: List[PricedTrade]) -> Buckets:
-    """Group priced trades into {ticker: {(ymd, counter): DayBucket}}."""
+    """Group priced trades into {ticker: {ymd: DayBucket}}."""
     buckets: Buckets = {}
     for p in priced:
-        by_key = buckets.setdefault(p.ticker, {})
-        key = (p.ymd, p.counter)
-        by_key.setdefault(key, DayBucket()).add(p.is_buy, p.qty, p.price)
+        by_day = buckets.setdefault(p.ticker, {})
+        by_day.setdefault(p.ymd, DayBucket()).add(p.is_buy, p.qty, p.price)
     return buckets
 
 
@@ -630,8 +560,7 @@ def apply_adjustments(priced: List[PricedTrade],
         else:
             out.append(PricedTrade(ticker=p.ticker, ymd=p.ymd,
                                    is_buy=p.is_buy, qty=p.qty * qty_factor,
-                                   price=p.price * price_factor,
-                                   counter=p.counter))
+                                   price=p.price * price_factor))
     return out
 
 
@@ -716,7 +645,7 @@ def adjustment_summary(priced: List[PricedTrade], adj: Adjustments,
     return lines
 
 
-# --- crypto (transaktiot.csv) + the EUR/USD and EUR/BTC series -------------
+# --- crypto (transaktiot.csv) + EUR/USD rate -------------------------------
 
 def _us_date_to_ymd(raw: str) -> int:
     """'06/15/2026' -> 20260615."""
@@ -745,341 +674,135 @@ def rate_asof(rates: List[Tuple[int, float]], ymd: int) -> Optional[float]:
     return rates[idx - 1][1] if idx > 0 else None
 
 
-def load_eur_btc_rates(path: str) -> List[Tuple[int, float]]:
-    """Load the CoinGecko EUR-per-BTC series — a JSON list of
-    ``[ms_epoch, eur_per_btc]`` pairs — sorted ascending by timestamp.
-
-    Anything malformed raises ``ValueError``: without this series two thirds of
-    the ledger has no price, so a wrong file must stop the run rather than
-    quietly halve the markers."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path}: invalid JSON: {exc}") from exc
-    if not isinstance(raw, list):
-        raise ValueError(f"{path}: top level must be a list of "
-                         "[ms_epoch, eur_per_btc] pairs")
-    rates: List[Tuple[int, float]] = []
-    for item in raw:
-        if not isinstance(item, list) or len(item) != 2:
-            continue
-        if any(isinstance(x, bool) or not isinstance(x, (int, float))
-               for x in item):
-            continue
-        rates.append((int(item[0]), float(item[1])))
-    if not rates:
-        raise ValueError(f"{path}: no [ms_epoch, eur_per_btc] pairs found")
-    rates.sort()
-    return rates
-
-
-def btc_rate_asof(rates: List[Tuple[int, float]],
-                  epoch_ms: int) -> Optional[float]:
-    """EUR-per-BTC at the latest sample <= ``epoch_ms`` (carry forward), or
-    None if the instant precedes the whole series.
-
-    Looked up by timestamp rather than by date: the series is daily for the
-    older history but intraday for its recent tail, where a day holds several
-    samples and the closest one to the trade is the right one."""
-    idx = bisect.bisect_right(rates, epoch_ms, key=lambda r: r[0])
-    return rates[idx - 1][1] if idx > 0 else None
-
-
-def _epoch_ms(when: str) -> int:
-    """'2015-05-18 08:38:00+00:00' -> milliseconds since the epoch."""
-    stamp = datetime.datetime.fromisoformat(when.strip())
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-    return int(stamp.timestamp() * 1000)
-
-
-def _chartable(paid_cur: str, recv_cur: str) -> Optional[bool]:
-    """True for a conversion pinefy can chart, False for a BTC<->stablecoin
-    row (skipped, but worth counting), None for one with no chart at all."""
-    if paid_cur == "EUR" or recv_cur == "EUR":
-        other = recv_cur if paid_cur == "EUR" else paid_cur
-        return True if other in CRYPTO_TICKERS else None
-    if paid_cur == "BTC" or recv_cur == "BTC":
-        other = recv_cur if paid_cur == "BTC" else paid_cur
-        return other not in STABLECOINS
-    return None
-
-
-def parse_conversions(path: str) -> Tuple[List[Conversion], int]:
-    """Read the chartable CONVERSION rows of transaktiot.csv.
-
-    Chartable means EUR<->{BTC,ETH,SOL} or BTC<->alt. Returns the conversions
-    and the number of BTC<->stablecoin rows skipped along the way."""
-    convs: List[Conversion] = []
-    skipped = 0
+def parse_crypto_trades(path: str) -> List[CryptoTrade]:
+    """Read EUR<->{BTC,ETH,SOL} CONVERSION rows from transaktiot.csv."""
+    trades: List[CryptoTrade] = []
     with open(path, encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             if (row.get("tyyppi") or "").strip() != "CONVERSION":
                 continue
             paid_cur = (row.get("valuutta (maksettu)") or "").strip()
             recv_cur = (row.get("valuutta (vastaanotettu)") or "").strip()
-            chartable = _chartable(paid_cur, recv_cur)
-            if chartable is None:
-                continue
-            if not chartable:
-                skipped += 1
+            if paid_cur == "EUR" and recv_cur in CRYPTO_TICKERS:
+                coin, is_buy = recv_cur, True
+                eur_raw, coin_raw = row["maksettu"], row["vastaanotettu"]
+            elif recv_cur == "EUR" and paid_cur in CRYPTO_TICKERS:
+                coin, is_buy = paid_cur, False
+                eur_raw, coin_raw = row["vastaanotettu"], row["maksettu"]
+            else:
                 continue
             try:
-                paid_qty = _to_float(row["maksettu"])
-                recv_qty = _to_float(row["vastaanotettu"])
+                eur = _to_float(eur_raw)
+                coin_amt = _to_float(coin_raw)
                 when = row["aika (UTC)"]
                 ymd = _to_ymd(when[:10])
-                epoch_ms = _epoch_ms(when)
             except (KeyError, ValueError):
                 continue
-            if paid_qty <= 0 or recv_qty <= 0:
+            if coin_amt <= 0:
                 continue
-            convs.append(Conversion(ymd=ymd, minute=when[:16],
-                                    epoch_ms=epoch_ms, paid_cur=paid_cur,
-                                    paid_qty=paid_qty, recv_cur=recv_cur,
-                                    recv_qty=recv_qty))
-    return convs, skipped
+            trades.append(CryptoTrade(coin=coin, ymd=ymd, is_buy=is_buy,
+                                      qty=coin_amt, eur_price=eur / coin_amt,
+                                      eur_value=eur, minute=when[:16]))
+    return trades
 
 
-def bundle_conversions(convs: List[Conversion]) -> List[Conversion]:
-    """Merge conversions filled in the same minute between the same pair of
-    currencies.
+def bundle_crypto_trades(trades: List[CryptoTrade]) -> List[CryptoTrade]:
+    """Merge conversions filled in the same minute on the same coin and side.
 
     Exchanges book one order as several partial fills seconds apart, so a
     single order can arrive as a dozen tiny rows. Grouping them back together
     is what makes the EUR threshold judge orders rather than fills.
 
-    The direction is part of the key: a buy and a sell of the same pair are
-    opposite orders, and netting them would distort both the merged price and
-    the drop decision. Markers are unaffected — a day bucket already sums
-    ``qty`` and ``price * qty``, and a bundle sums to the same."""
-    merged: Dict[Tuple[str, str, str], Conversion] = {}
-    for c in convs:
-        key = (c.minute, c.paid_cur, c.recv_cur)
+    Buys and sells stay apart: they are opposite orders, and netting them would
+    distort both the merged price and the drop decision. The merged price is
+    the order's volume-weighted average. Markers are unaffected — a day bucket
+    already sums ``qty`` and ``price * qty``, and a bundle sums to the same.
+    """
+    merged: Dict[Tuple[str, str, bool], CryptoTrade] = {}
+    for t in trades:
+        key = (t.minute, t.coin, t.is_buy)
         first = merged.get(key)
         if first is None:
-            merged[key] = Conversion(**vars(c))
+            merged[key] = CryptoTrade(**vars(t))
             continue
-        first.paid_qty += c.paid_qty
-        first.recv_qty += c.recv_qty
+        first.qty += t.qty
+        first.eur_value += t.eur_value
+        first.eur_price = first.eur_value / first.qty
     return list(merged.values())
 
 
-def value_conversions(convs: List[Conversion],
-                      btc_rates: List[Tuple[int, float]]
-                      ) -> Tuple[List[Conversion], int]:
-    """Fill in each conversion's EUR value, dropping the swaps that cannot be
-    priced, and return them with a count of the drops.
-
-    A conversion with a EUR leg is worth exactly that leg. A BTC<->alt swap has
-    none, so its BTC amount is priced from the EUR/BTC series as of the
-    execution minute; a swap older than the whole series has no price and is
-    dropped, and so is every swap when the series is empty — that is how a run
-    without ``--eur-btc-rates`` leaves the swaps out. Run this after bundling,
-    so the value describes the whole order.
-    """
-    kept: List[Conversion] = []
-    unpriced = 0
-    for c in convs:
-        if c.paid_cur == "EUR":
-            c.eur_value = c.paid_qty
-        elif c.recv_cur == "EUR":
-            c.eur_value = c.recv_qty
-        else:
-            btc_qty = c.recv_qty if c.recv_cur == "BTC" else c.paid_qty
-            rate = btc_rate_asof(btc_rates, c.epoch_ms)
-            if rate is None:
-                unpriced += 1
-                continue
-            c.eur_value = btc_qty * rate
-        kept.append(c)
-    return kept, unpriced
-
-
-def drop_conversion_dust(convs: List[Conversion],
-                         min_eur: float) -> Tuple[List[Conversion], int]:
+def drop_crypto_dust(trades: List[CryptoTrade],
+                     min_eur: float) -> Tuple[List[CryptoTrade], int]:
     """Split off conversions worth less than ``min_eur``, returning the ones
     kept and how many were dropped.
 
-    A conversion worth exactly the threshold is kept. A non-positive
-    ``min_eur`` disables the filter."""
+    The comparison is on the EUR leg as booked, so a trade worth exactly the
+    threshold is kept. A non-positive ``min_eur`` disables the filter.
+    """
     if min_eur <= 0:
-        return convs, 0
-    kept = [c for c in convs if c.eur_value >= min_eur]
-    return kept, len(convs) - len(kept)
+        return trades, 0
+    kept = [t for t in trades if t.eur_value >= min_eur]
+    return kept, len(trades) - len(kept)
 
 
-def _swap_legs(c: Conversion) -> Tuple[float, float, str, bool]:
-    """A BTC<->alt swap as (BTC amount, alt amount, alt, BTC was received)."""
-    if c.recv_cur == "BTC":
-        return c.recv_qty, c.paid_qty, c.paid_cur, True
-    return c.paid_qty, c.recv_qty, c.recv_cur, False
-
-
-def _coin_markers(priced: List[PricedTrade], coin: str, ymd: int,
-                  is_buy: bool, qty: float, eur_price: float, counter: str,
-                  usd_rates: List[Tuple[int, float]]) -> None:
-    """Append a known coin's EUR-chart marker and, when a USD-per-EUR rate
-    covers the date, its USDT-chart marker at the converted price."""
-    eur_ticker, usdt_ticker = CRYPTO_TICKERS[coin]
-    priced.append(PricedTrade(ticker=eur_ticker, ymd=ymd, is_buy=is_buy,
-                              qty=qty, price=eur_price, counter=counter))
-    rate = rate_asof(usd_rates, ymd)
-    if rate is not None:
-        priced.append(PricedTrade(ticker=usdt_ticker, ymd=ymd, is_buy=is_buy,
-                                  qty=qty, price=eur_price * rate,
-                                  counter=counter))
-
-
-def conversion_priced_trades(convs: List[Conversion],
-                             usd_rates: List[Tuple[int, float]]
-                             ) -> List[PricedTrade]:
-    """Fan out every conversion to the charts it belongs on.
-
-    A EUR conversion marks the coin's Kraken EUR and Binance USDT charts, as
-    before. A BTC<->alt swap marks three things: the BTC charts, at the BTC
-    amount and the EUR price the swap was valued at; the bare ``ALTBTC`` pair
-    chart, at the exact price the ledger booked; and — for the alts that have
-    their own tickers — that coin's charts at the derived EUR price."""
+def crypto_priced_trades(cryptos: List[CryptoTrade],
+                         rates: List[Tuple[int, float]]) -> List[PricedTrade]:
+    """Fan out each conversion to its Kraken EUR and Binance USDT tickers.
+    The USDT trade is skipped when no rate is available for its date."""
     priced: List[PricedTrade] = []
-    for c in convs:
-        if c.paid_cur == "EUR" or c.recv_cur == "EUR":
-            is_buy = c.paid_cur == "EUR"
-            coin = c.recv_cur if is_buy else c.paid_cur
-            qty = c.recv_qty if is_buy else c.paid_qty
-            _coin_markers(priced, coin, c.ymd, is_buy, qty,
-                          c.eur_value / qty, "EUR", usd_rates)
-            continue
-        btc_qty, alt_qty, alt, btc_in = _swap_legs(c)
-        eur_per_btc = c.eur_value / btc_qty
-        alt_in_btc = btc_qty / alt_qty
-        _coin_markers(priced, "BTC", c.ymd, btc_in, btc_qty, eur_per_btc,
-                      alt, usd_rates)
-        priced.append(PricedTrade(ticker=f"{alt}BTC", ymd=c.ymd,
-                                  is_buy=not btc_in, qty=alt_qty,
-                                  price=alt_in_btc, counter="BTC"))
-        if alt in CRYPTO_TICKERS:
-            _coin_markers(priced, alt, c.ymd, not btc_in, alt_qty,
-                          alt_in_btc * eur_per_btc, "BTC", usd_rates)
+    for c in cryptos:
+        eur_ticker, usdt_ticker = CRYPTO_TICKERS[c.coin]
+        priced.append(PricedTrade(ticker=eur_ticker, ymd=c.ymd,
+                                  is_buy=c.is_buy, qty=c.qty,
+                                  price=c.eur_price))
+        rate = rate_asof(rates, c.ymd)
+        if rate is not None:
+            priced.append(PricedTrade(ticker=usdt_ticker, ymd=c.ymd,
+                                      is_buy=c.is_buy, qty=c.qty,
+                                      price=c.eur_price * rate))
     return priced
 
 
 # --- Pine v6 generation ----------------------------------------------------
 
 def _num(x: float) -> str:
-    """Shortest plain-decimal literal keeping SIGNIFICANT_DIGITS of ``x``.
-
-    Every character of the generated script counts against Pine's token budget
-    (CE10117) and the embedded data is most of the script, so literals are cut
-    to the precision a marker can actually show: no exponent (Pine's
-    ``str.tonumber`` reads plain decimals), no trailing zeros, no trailing
-    ``.0``. Small values keep their significant digits rather than a fixed
-    number of decimals — alt/BTC prices run down to 1e-8."""
-    if x == 0:
-        return "0"
-    decimals = SIGNIFICANT_DIGITS - 1 - int(math.floor(math.log10(abs(x))))
-    s = f"{x:.{max(decimals, 0)}f}"
-    return s.rstrip("0").rstrip(".") if "." in s else s
+    """Compact numeric literal (trim trailing zeros, keep it a float)."""
+    s = f"{x:.6f}".rstrip("0").rstrip(".")
+    return s if "." in s else s + ".0"
 
 
-def _ymd_deltas(ymds: List[int]) -> List[str]:
-    """A date column as its first date followed by day-number steps.
-
-    The dates are sorted and mostly a few days apart, so ``20161028,1,2`` costs
-    a third of what three full dates would. The script sums them back up."""
-    out = [str(ymds[0])]
-    out += [str(b - a) for a, b in zip(ymds, ymds[1:])]
-    return out
-
-
-def _pine_array(name: str, values: List[str], fn: str) -> str:
+def _pine_array(name: str, values: List[str], type_hint: str) -> str:
     # Embed as a single comma-joined string literal split at runtime, not
     # array.from(...): hundreds of literals per branch would exceed Pine's
-    # per-`if`-branch bytecode limit (CE10205). The array is filled in place
-    # rather than assigned, because a Pine function may not assign to a global.
-    # An all-zero column is emitted as a bare clear: the reader treats a short
-    # array as zeros, which is what most symbols' counter column is.
-    if all(v == "0" for v in values):
-        return f"        array.clear({name})"
-    return f'        {fn}({name}, "{",".join(values)}")'
+    # per-`if`-branch bytecode limit (CE10205).
+    if not values:
+        return f"    {name} := array.new<{type_hint}>()"
+    fn = "_toInts" if type_hint == "int" else "_toFloats"
+    return f'    {name} := {fn}("{",".join(values)}")'
 
 
-def _order_counters(by_key: Dict[Tuple[int, str], DayBucket]) -> List[str]:
-    """Order a symbol's counter currencies for the name table.
-
-    The order is also the shade order — a swap marker's colour is its index
-    into a palette of ``SWAP_SHADES`` — so counters that share a candle and a
-    side are pushed onto different shades wherever the palette allows. That is
-    what lets a busy day's price ticks be told apart. EUR draws in the plain
-    colour and constrains nothing.
-
-    Ties keep first-appearance order, so the output stays stable between runs.
-    """
-    candles: Dict[Tuple[int, bool], set] = {}
-    order: List[str] = []
-    for (ymd, counter), bucket in sorted(by_key.items()):
-        if counter not in order:
-            order.append(counter)
-        for is_buy, qty in ((True, bucket.buy_qty), (False, bucket.sell_qty)):
-            if qty > 0:
-                candles.setdefault((ymd, is_buy), set()).add(counter)
-    clash: Dict[str, set] = {name: set() for name in order}
-    for members in candles.values():
-        for name in members:
-            clash[name] |= {other for other in members
-                            if other != name and other not in ("", "EUR")}
-    slots: Dict[str, int] = {}
-    taken: set = set()
-    rank = {name: i for i, name in enumerate(order)}
-    busiest = sorted(order, key=lambda n: (-len(clash[n]), rank[n]))
-    for name in busiest:
-        used = {slots[o] % SWAP_SHADES for o in clash[name] if o in slots}
-        free = [p for p in range(len(order)) if p not in taken]
-        slots[name] = next((p for p in free if p % SWAP_SHADES not in used),
-                           free[0])
-        taken.add(slots[name])
-    return [name for name, _ in sorted(slots.items(), key=lambda kv: kv[1])]
-
-
-def _symbol_block(ticker: str, by_key: Dict[Tuple[int, str], DayBucket]) -> str:
+def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     """One top-level `if barstate.isfirst and <symbol matches>` block loading a
-    symbol's day buckets, as one branch of a loader function. Kept un-nested
-    (one `if` per symbol) so no single branch grows large enough to hit Pine's
-    per-branch limit (CE10205).
-
-    Each row carries the index of its counter currency into the per-symbol name
-    table, which is what the label's second line names and what the EUR/swap
-    toggles filter on. A pair chart is matched by bare symbol only: `ALTBTC`
-    has no exchange, so the markers show on whichever one you open."""
+    symbol's day buckets. Kept un-nested (one `if` per symbol) so no single
+    branch grows large enough to hit Pine's per-branch limit (CE10205)."""
     symbol = ticker.split(":", 1)[1] if ":" in ticker else ticker
-    keys = sorted(by_key)
-    names = _order_counters(by_key)
-    if len(names) >= COUNTER_STRIDE:
-        raise ValueError(f"{ticker}: {len(names)} counter currencies exceeds "
-                         f"the {COUNTER_STRIDE - 1} the marker key allows")
-    index = {name: str(i) for i, name in enumerate(names)}
-    ymds = _ymd_deltas([ymd for ymd, _counter in keys])
-    ctrs = [index[counter] for _ymd, counter in keys]
-    buy_q = [_num(by_key[k].buy_qty) for k in keys]
-    buy_pv = [_num(by_key[k].buy_pv) for k in keys]
-    sell_q = [_num(by_key[k].sell_qty) for k in keys]
-    sell_pv = [_num(by_key[k].sell_pv) for k in keys]
-    if ":" in ticker:
-        guard = f'_m("{ticker}", "{symbol}")'
-        for alias in TICKER_ALIASES.get(ticker, ()):
-            guard += f' or syminfo.tickerid == "{alias}"'
-    else:
-        guard = f'syminfo.ticker == "{symbol}"'
+    days = sorted(by_day)
+    ymds = [str(d) for d in days]
+    buy_q = [_num(by_day[d].buy_qty) for d in days]
+    buy_pv = [_num(by_day[d].buy_pv) for d in days]
+    sell_q = [_num(by_day[d].sell_qty) for d in days]
+    sell_pv = [_num(by_day[d].sell_pv) for d in days]
+    tickerids = (ticker,) + TICKER_ALIASES.get(ticker, ())
+    matches = [f'syminfo.tickerid == "{t}"' for t in tickerids]
+    matches.append(f'syminfo.ticker == "{symbol}"')
+    guard = " or ".join(matches)
     lines = [
-        f"    if {guard}",
-        f'        _d(gYmd, "{",".join(ymds)}")',
-        _pine_array("gCtr", ctrs, "_i"),
-        _pine_array("gBuyQ", buy_q, "_f"),
-        _pine_array("gBuyPV", buy_pv, "_f"),
-        _pine_array("gSellQ", sell_q, "_f"),
-        _pine_array("gSellPV", sell_pv, "_f"),
-        f'        _s(gCtrName, "{",".join(names)}")',
+        f"if barstate.isfirst and ({guard})",
+        _pine_array("gYmd", ymds, "int"),
+        _pine_array("gBuyQ", buy_q, "float"),
+        _pine_array("gBuyPV", buy_pv, "float"),
+        _pine_array("gSellQ", sell_q, "float"),
+        _pine_array("gSellPV", sell_pv, "float"),
     ]
     return "\n".join(lines)
 
@@ -1094,84 +817,33 @@ indicator("Trades", overlay=true, max_lines_count=500, max_labels_count=500)
 // to each side, spanning the candle and slightly into its neighbours).
 markerBars = input.int(1, "Marker half-width (bars)", minval=1, maxval=10)
 
-// One candle can carry several markers of the same side — a EUR sale and two
-// alt swaps, say — and anchored at the bar they would print on top of each
-// other. Each label steps this much further from the candle, as a percentage
-// of the price so the spacing looks the same at 600 and at 60000.
-labelGap = input.float(4.0, "Label spacing (% of price)", minval=0.0,
-     step=0.5)
-
-// Crypto charts carry two kinds of marker: trades against EUR and swaps
-// against another coin. A busy chart can hold more of both than TradingView
-// will draw (see the cap below), so either kind can be hidden.
-showEur  = input.bool(true, "EUR trades", group="Crypto markers")
-showSwap = input.bool(true, "Alt swaps",  group="Crypto markers")
-
 // --- embedded trade data (per-symbol, per-day buckets) --------------------
 // Parallel arrays for the CURRENT chart symbol only, filled on the first bar.
 // Data is embedded as comma-joined strings and parsed at runtime (an inline
 // array.from() of hundreds of literals would exceed Pine's per-branch limit).
-// gCtr indexes gCtrName, the symbol's counter currencies ("EUR", "ZEC", ...);
-// stock symbols carry a single empty name and draw no second label line.
-var array<int>    gYmd     = array.new<int>()
-var array<int>    gCtr     = array.new<int>()
-var array<float>  gBuyQ    = array.new<float>()
-var array<float>  gBuyPV   = array.new<float>()
-var array<float>  gSellQ   = array.new<float>()
-var array<float>  gSellPV  = array.new<float>()
-var array<string> gCtrName = array.new<string>()
+var array<int>   gYmd    = array.new<int>()
+var array<float> gBuyQ   = array.new<float>()
+var array<float> gBuyPV  = array.new<float>()
+var array<float> gSellQ  = array.new<float>()
+var array<float> gSellPV = array.new<float>()
 
-// Loading helpers. The names are one letter because the loaders below call
-// them thousands of times and Pine caps the whole script's token count
-// (CE10117): _f floats, _i ints, _d dates, _s strings, _m symbol match.
-// The arrays are filled in place, never reassigned — the loaders are
-// functions, and a Pine function may not assign to a global.
-_f(array<float> dst, string s) =>
-    array.clear(dst)
+_toFloats(s) =>
+    out = array.new<float>()
     parts = str.split(s, ",")
     for i = 0 to array.size(parts) - 1
-        array.push(dst, str.tonumber(array.get(parts, i)))
+        array.push(out, str.tonumber(array.get(parts, i)))
+    out
 
-_i(array<int> dst, string s) =>
-    array.clear(dst)
+_toInts(s) =>
+    out = array.new<int>()
     parts = str.split(s, ",")
     for i = 0 to array.size(parts) - 1
-        array.push(dst, int(str.tonumber(array.get(parts, i))))
+        array.push(out, int(str.tonumber(array.get(parts, i))))
+    out
 
-// Dates arrive as the first YYYYMMDD followed by steps, which is a third of
-// the characters that spelling every date out would cost.
-_d(array<int> dst, string s) =>
-    array.clear(dst)
-    parts = str.split(s, ",")
-    int ymd = 0
-    for i = 0 to array.size(parts) - 1
-        ymd += int(str.tonumber(array.get(parts, i)))
-        array.push(dst, ymd)
-
-_s(array<string> dst, string s) =>
-    array.clear(dst)
-    parts = str.split(s, ",")
-    for i = 0 to array.size(parts) - 1
-        array.push(dst, array.get(parts, i))
-
-_m(string tid, string sym) =>
-    syminfo.tickerid == tid or syminfo.ticker == sym
-
-// A column of nothing but zeros is emitted as an empty array, so reads past
-// the end mean zero rather than an error.
-_at(array<float> a, int i) =>
-    array.size(a) > i ? array.get(a, i) : 0.0
-
-_ai(array<int> a, int i) =>
-    array.size(a) > i ? array.get(a, i) : 0
-
-// The per-symbol data lives in functions, in chunks: all of it inline would
-// overrun the main body's size limit (CE10295), and one un-nested `if` per
-// symbol keeps any single branch under the per-branch limit (CE10205).
-{symbol_loaders}
-
-if barstate.isfirst
-{loader_calls}
+// One un-nested `if barstate.isfirst and <match>` per symbol (see pinefy.py):
+// a single combined branch would exceed Pine's per-branch limit (CE10205).
+{symbol_blocks}
 
 hasData = array.size(gYmd) > 0
 
@@ -1196,70 +868,25 @@ if hasData
         array.push(periodLast, bar_index)
     array.set(periodLast, array.size(periodLast) - 1, bar_index)
 
-// Markers are keyed by bar AND counter currency, packed into one int so the
-// accumulator maps stay single-keyed. The stride matches COUNTER_STRIDE in
-// pinefy.py, which refuses to emit more counters than it leaves room for.
-ctrStride = {counter_stride}
-
-_ctrName(int i) =>
-    array.size(gCtrName) > i ? array.get(gCtrName, i) : ""
-
-_keyOf(int ob, int c) => ob * ctrStride + c
-_keyBar(int k) => int(math.floor(k / ctrStride))
-_keyCtr(int k) => k % ctrStride
-
-// Trades against EUR are the plain green / red. A swap takes a shade of the
-// same side's colour, picked by counter currency, so a candle holding several
-// swaps says which price tick belongs to which label.
-var array<color> swapBuys  = array.from({swap_buys})
-var array<color> swapSells = array.from({swap_sells})
-
-_markerColor(bool isBuy, string ctr, int c) =>
-    bool swap = ctr != "" and ctr != "EUR"
-    color out = isBuy ? color.new(color.green, 0) : color.new(color.red, 0)
-    if swap and isBuy
-        out := array.get(swapBuys, c % array.size(swapBuys))
-    if swap and not isBuy
-        out := array.get(swapSells, c % array.size(swapSells))
-    out
-
 // One centered marker line at the VWAP + a total-volume label, on bar `ob`.
-// A swap adds a second label line naming the coin on the other side: the
-// charted asset was received ("<- ZEC") or paid ("-> ZEC"). Trades against
-// EUR say nothing — that is the default, and a line on every marker only
-// makes them bigger.
-//
-// `slot` is how many markers of this side already sit on this candle and
-// `base` is that side's outermost price there, so the labels of a busy day
-// read as an evenly spaced column instead of one illegible pile. The price
-// ticks stay put — they mark real prices, and their colour says which label
-// belongs to which.
-drawMarker(int ob, float vwap, float qty, bool isBuy, string ctr, int c, int slot, float base) =>
+drawMarker(int ob, float vwap, float qty, bool isBuy) =>
     int xl = math.max(ob - markerBars, 0)
-    color col = _markerColor(isBuy, ctr, c)
+    color col = isBuy ? color.new(color.green, 0) : color.new(color.red, 0)
     line.new(xl, vwap, ob + markerBars, vwap, xloc=xloc.bar_index,
          color=col, width=2)
-    string txt = str.tostring(qty, "#.####")
-    if ctr != "" and ctr != "EUR"
-        txt := txt + "\\n" + (isBuy ? "← " : "→ ") + ctr
-    float step = labelGap / 100 * (1 + slot)
-    float y = base * (isBuy ? 1 - step : 1 + step)
-    label.new(ob, y, txt, yloc=yloc.price,
+    label.new(ob, na, str.tostring(qty, "#.####"),
+         yloc=isBuy ? yloc.belowbar : yloc.abovebar,
          style=isBuy ? label.style_label_up : label.style_label_down,
          color=col, textcolor=color.white, size=size.small)
 
 acc(m, k, v) =>
     map.put(m, k, (na(map.get(m, k)) ? 0.0 : map.get(m, k)) + v)
 
-// How many markers of one side already sit on a bar, counting this one.
-_slot(m, ob) =>
-    int n = na(map.get(m, ob)) ? 0 : map.get(m, ob)
-    map.put(m, ob, n + 1)
-    n
-
+// Draw once, after all history is loaded and the period boundaries are known.
 // Each period's trades are merged: total quantity, VWAP price (Σpv / Σqty).
-// A function, again to keep the main body under its size limit (CE10295).
-_drawAll() =>
+var bool drawn = false
+if hasData and barstate.islast and not drawn
+    drawn := true
     int np = array.size(periodYmd)
     if np > 0
         map<int, float> mBuyQ  = map.new<int, float>()
@@ -1269,10 +896,6 @@ _drawAll() =>
         int pj = 0
         for i = 0 to array.size(gYmd) - 1
             int y = array.get(gYmd, i)
-            int c = _ai(gCtr, i)
-            string cname = _ctrName(c)
-            // A stock marker (no counter currency) is never toggled off.
-            bool shown = cname == "" ? true : (cname == "EUR" ? showEur : showSwap)
             // advance to the last period whose start is <= this trade date
             // (if/break, since Pine's `and` does not short-circuit the index)
             while pj + 1 < np
@@ -1280,107 +903,40 @@ _drawAll() =>
                     pj += 1
                 else
                     break
-            if shown and array.get(periodYmd, pj) <= y
+            if array.get(periodYmd, pj) <= y
                 int fb = array.get(periodFirst, pj)
                 int lb = array.get(periodLast, pj)
                 int ob = int(math.round((fb + lb) / 2))
-                int k = _keyOf(ob, c)
-                float bq = _at(gBuyQ, i)
-                float sq = _at(gSellQ, i)
-                if bq > 0
-                    acc(mBuyQ, k, bq)
-                    acc(mBuyPV, k, _at(gBuyPV, i))
-                if sq > 0
-                    acc(mSelQ, k, sq)
-                    acc(mSelPV, k, _at(gSellPV, i))
-        // Buys and sells are drawn in one interleaved pass, oldest bar first:
-        // rows arrive date-sorted, so when a chart holds more markers than
-        // TradingView keeps, what it discards is the oldest history rather
-        // than every marker of one side.
+                if array.get(gBuyQ, i) > 0
+                    acc(mBuyQ, ob, array.get(gBuyQ, i))
+                    acc(mBuyPV, ob, array.get(gBuyPV, i))
+                if array.get(gSellQ, i) > 0
+                    acc(mSelQ, ob, array.get(gSellQ, i))
+                    acc(mSelPV, ob, array.get(gSellPV, i))
         array<int> bk = map.keys(mBuyQ)
+        if array.size(bk) > 0
+            for j = 0 to array.size(bk) - 1
+                int ob = array.get(bk, j)
+                float q = map.get(mBuyQ, ob)
+                drawMarker(ob, map.get(mBuyPV, ob) / q, q, true)
         array<int> sk = map.keys(mSelQ)
-        map<int, int> slotBuy = map.new<int, int>()
-        map<int, int> slotSel = map.new<int, int>()
-        int nb = array.size(bk)
-        int ns = array.size(sk)
-        // Per bar, the outermost price of each side: every label of that bar
-        // and side hangs off it, so they stack evenly however their own
-        // prices happen to fall.
-        map<int, float> baseBuy = map.new<int, float>()
-        map<int, float> baseSel = map.new<int, float>()
-        for j = 0 to nb - 1
-            int kk = array.get(bk, j)
-            float p = map.get(mBuyPV, kk) / map.get(mBuyQ, kk)
-            float cur = map.get(baseBuy, _keyBar(kk))
-            if na(cur) or p < cur
-                map.put(baseBuy, _keyBar(kk), p)
-        for j = 0 to ns - 1
-            int kk = array.get(sk, j)
-            float p = map.get(mSelPV, kk) / map.get(mSelQ, kk)
-            float cur = map.get(baseSel, _keyBar(kk))
-            if na(cur) or p > cur
-                map.put(baseSel, _keyBar(kk), p)
-        int bi = 0
-        int si = 0
-        while bi < nb or si < ns
-            bool takeBuy = si >= ns
-            if bi < nb and si < ns
-                takeBuy := _keyBar(array.get(bk, bi)) <= _keyBar(array.get(sk, si))
-            int k = takeBuy ? array.get(bk, bi) : array.get(sk, si)
-            float q = takeBuy ? map.get(mBuyQ, k) : map.get(mSelQ, k)
-            float pv = takeBuy ? map.get(mBuyPV, k) : map.get(mSelPV, k)
-            int ob = _keyBar(k)
-            int c = _keyCtr(k)
-            int slot = 0
-            float base = 0.0
-            if takeBuy
-                slot := _slot(slotBuy, ob)
-                base := map.get(baseBuy, ob)
-            else
-                slot := _slot(slotSel, ob)
-                base := map.get(baseSel, ob)
-            drawMarker(ob, pv / q, q, takeBuy, _ctrName(c), c, slot, base)
-            if takeBuy
-                bi += 1
-            else
-                si += 1
-
-// Draw once, after all history is loaded and the period boundaries are known.
-var bool drawn = false
-if hasData and barstate.islast and not drawn
-    drawn := true
-    _drawAll()
+        if array.size(sk) > 0
+            for j = 0 to array.size(sk) - 1
+                int ob = array.get(sk, j)
+                float q = map.get(mSelQ, ob)
+                drawMarker(ob, map.get(mSelPV, ob) / q, q, false)
 '''
 
 
-def _loader_chunks(buckets: Buckets) -> List[List[str]]:
-    """Group the symbol blocks into loader-function bodies of bounded size."""
-    chunks: List[List[str]] = []
-    used = 0
-    for ticker in sorted(buckets):
-        block = _symbol_block(ticker, buckets[ticker])
-        if not chunks or used + len(block) > LOADER_BUDGET_BYTES:
-            chunks.append([])
-            used = 0
-        chunks[-1].append(block)
-        used += len(block)
-    return chunks
-
-
 def generate_pine(buckets: Buckets) -> str:
-    chunks = _loader_chunks(buckets)
-    loaders = [f"_load{n}() =>\n" + "\n".join(chunk)
-               for n, chunk in enumerate(chunks)]
-    calls = [f"    _load{n}()" for n in range(len(chunks))]
-    if not chunks:
-        loaders = ["_load0() =>\n    // no resolved symbols\n"
-                   "    int _ignore = 0"]
-        calls = ["    _load0()"]
-    return PINE_TEMPLATE.format(symbol_loaders="\n\n".join(loaders),
-                                loader_calls="\n".join(calls),
-                                counter_stride=COUNTER_STRIDE,
-                                swap_buys=", ".join(SWAP_BUY_SHADES),
-                                swap_sells=", ".join(SWAP_SELL_SHADES))
+    if buckets:
+        blocks = "\n".join(
+            _symbol_block(ticker, buckets[ticker])
+            for ticker in sorted(buckets)
+        )
+    else:
+        blocks = "// no resolved symbols\nint _ignore = 0"
+    return PINE_TEMPLATE.format(symbol_blocks=blocks)
 
 
 # --- cache -----------------------------------------------------------------
@@ -1441,51 +997,22 @@ def _stock_priced(args: argparse.Namespace,
     return priced
 
 
-def _crypto_priced(args: argparse.Namespace,
-                   btc_rates: List[Tuple[int, float]]) -> List[PricedTrade]:
-    """Read conversions from --crypto, bundle partial fills into orders, drop
-    dust, and fan out to every chart they belong on."""
-    convs, stablecoin = parse_conversions(args.crypto)
-    print(f"Read {len(convs)} chartable conversion(s) from {args.crypto}.")
-    if stablecoin:
-        print(f"  skipped {stablecoin} BTC<->stablecoin row(s).")
-    convs = bundle_conversions(convs)
-    print(f"  bundled into {len(convs)} order(s) by minute.")
-    convs, unpriced = value_conversions(convs, btc_rates)
-    if unpriced and args.eur_btc_rates:
-        print(f"  skipped {unpriced} swap(s) predating the EUR/BTC series.")
-    elif unpriced:
-        print(f"  left out {unpriced} BTC swap(s): no --eur-btc-rates given.")
-    convs, dropped = drop_conversion_dust(convs, args.min_crypto_eur)
+def _crypto_priced(args: argparse.Namespace) -> List[PricedTrade]:
+    """Read crypto conversions from --crypto, bundle partial fills into
+    orders, drop dust, and fan out to EUR/USDT tickers using --rates."""
+    cryptos = parse_crypto_trades(args.crypto)
+    print(f"Read {len(cryptos)} EUR<->crypto trade(s) from {args.crypto}.")
+    cryptos = bundle_crypto_trades(cryptos)
+    print(f"  bundled into {len(cryptos)} order(s) by minute.")
+    cryptos, dropped = drop_crypto_dust(cryptos, args.min_crypto_eur)
     if dropped:
         print(f"  dropped {dropped} order(s) under "
               f"{args.min_crypto_eur:.2f} EUR.")
-    priced = conversion_priced_trades(convs, load_rates(args.eur_usd_rates))
-    swaps = sum(1 for p in priced if p.counter != "EUR")
-    print(f"  {len(priced)} crypto marker(s), {swaps} from BTC swaps.")
+    rates = load_rates(args.rates)
+    priced = crypto_priced_trades(cryptos, rates)
+    n_usdt = sum(1 for p in priced if p.ticker.startswith("BINANCE:"))
+    print(f"  {n_usdt} USDT marker(s) via EUR/USD rate.")
     return priced
-
-
-def report_overflow(buckets: Buckets) -> None:
-    """Warn about charts holding more markers than TradingView will draw.
-
-    Pine keeps the most recently created drawings, and the script creates them
-    oldest first, so the ones lost are the oldest — invisibly. Naming the
-    EUR/swap split says which toggle brings the chart back under the cap."""
-    for ticker in sorted(buckets):
-        eur = swap = 0
-        for (_ymd, counter), bucket in buckets[ticker].items():
-            markers = 1 if bucket.buy_qty > 0 else 0
-            markers += 1 if bucket.sell_qty > 0 else 0
-            if counter in ("", "EUR"):
-                eur += markers
-            else:
-                swap += markers
-        if eur + swap > MAX_DRAWINGS:
-            print(f"  ! {ticker}: {eur + swap} markers ({eur} EUR, {swap} "
-                  f"swap) — TradingView draws the newest {MAX_DRAWINGS}; "
-                  "untick 'EUR trades' or 'Alt swaps' to see the rest.",
-                  file=sys.stderr)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1493,13 +1020,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--nordnet", help="Nordnet stock CSV export (stocks omitted "
                     "if not given)")
-    ap.add_argument("--crypto", help="custom crypto ledger (crypto omitted if "
-                    "not given; requires --eur-usd-rates)")
-    ap.add_argument("--eur-usd-rates",
+    ap.add_argument("--crypto", help="custom crypto ledger (crypto "
+                    "omitted if not given; requires --rates)")
+    ap.add_argument("--rates",
                     help="USD-per-EUR daily CSV; required with --crypto")
-    ap.add_argument("--eur-btc-rates",
-                    help="EUR-per-BTC CoinGecko JSON ([ms_epoch, rate] "
-                         "pairs); BTC<->alt swaps are left out without it")
     ap.add_argument("--min-crypto-eur", type=float,
                     default=DEFAULT_MIN_CRYPTO_EUR,
                     help=f"drop crypto orders worth less than this many EUR "
@@ -1520,23 +1044,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.nordnet and not args.crypto:
         ap.error("nothing to do: give --nordnet and/or --crypto")
-    if args.crypto and not args.eur_usd_rates:
-        ap.error("--eur-usd-rates is required when --crypto is given")
+    if args.crypto and not args.rates:
+        ap.error("--rates is required when --crypto is given")
     if args.min_crypto_eur < 0:
         ap.error("--min-crypto-eur must be >= 0")
     for flag, path in (("--nordnet", args.nordnet),
                        ("--crypto", args.crypto),
-                       ("--eur-usd-rates", args.eur_usd_rates),
-                       ("--eur-btc-rates", args.eur_btc_rates),
+                       ("--rates", args.rates),
                        ("--adjustments", args.adjustments)):
         if path and not os.path.exists(path):
             ap.error(f"{flag}: file not found: {path}")
 
-    btc_rates: List[Tuple[int, float]] = []
     try:
         adj = load_adjustments(args.adjustments or DEFAULT_ADJUSTMENTS)
-        if args.eur_btc_rates:
-            btc_rates = load_eur_btc_rates(args.eur_btc_rates)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -1544,14 +1064,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.nordnet:
         priced += _stock_priced(args, adj)
     if args.crypto:
-        priced += _crypto_priced(args, btc_rates)
+        priced += _crypto_priced(args)
     received = received_trades(adj)
     priced += received
     for line in adjustment_summary(priced, adj, received):
         print(line)
     priced = apply_adjustments(priced, adj)
     buckets = aggregate(priced)
-    report_overflow(buckets)
     pine = generate_pine(buckets)
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(pine)
