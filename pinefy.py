@@ -90,6 +90,14 @@ TICKER_ALIASES = {usdt: (f"COINBASE:{coin}USD",)
 # TradingView exchange codes in the user's chosen priority order.
 EXCHANGE_PRIORITY = ("XETR", "OMXHEX", "NYSE", "NASDAQ", "CBOE")
 
+# The symbol-search endpoint's `exchange` field is sometimes a display name
+# rather than the exchange code TradingView charts actually use in tickerids
+# (what `ticker.standard()` returns), e.g. NYSE Arca-routed ETFs come back
+# tagged "NYSE Arca" but trade under "BATS" on the chart.
+EXCHANGE_ALIASES = {
+    "NYSE Arca": "BATS",
+}
+
 SEARCH_URL = (
     "https://symbol-search.tradingview.com/symbol_search/"
     "?text={isin}&type=&exchange=&lang=en"
@@ -313,6 +321,7 @@ def pick_ticker(candidates: List[dict]) -> Optional[str]:
 
     _, chosen = min(enumerate(usable), key=rank)
     exchange = chosen.get("exchange", "")
+    exchange = EXCHANGE_ALIASES.get(exchange, exchange)
     symbol = chosen.get("symbol", "")
     if not symbol:
         return None
@@ -785,7 +794,6 @@ def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     """One top-level `if barstate.isfirst and <symbol matches>` block loading a
     symbol's day buckets. Kept un-nested (one `if` per symbol) so no single
     branch grows large enough to hit Pine's per-branch limit (CE10205)."""
-    symbol = ticker.split(":", 1)[1] if ":" in ticker else ticker
     days = sorted(by_day)
     ymds = [str(d) for d in days]
     buy_q = [_num(by_day[d].buy_qty) for d in days]
@@ -793,8 +801,8 @@ def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     sell_q = [_num(by_day[d].sell_qty) for d in days]
     sell_pv = [_num(by_day[d].sell_pv) for d in days]
     tickerids = (ticker,) + TICKER_ALIASES.get(ticker, ())
-    matches = [f'syminfo.tickerid == "{t}"' for t in tickerids]
-    matches.append(f'syminfo.ticker == "{symbol}"')
+    symbols = [t.split(":", 1)[1] if ":" in t else t for t in tickerids]
+    matches = [f'syminfo.ticker == "{s}"' for s in symbols]
     guard = " or ".join(matches)
     lines = [
         f"if barstate.isfirst and ({guard})",
