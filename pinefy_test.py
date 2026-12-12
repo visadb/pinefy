@@ -204,8 +204,10 @@ def test_generate_pine_embeds_data_as_strings() -> None:
 
 def test_generate_pine_marker_is_centered_and_tunable() -> None:
     src = pinefy.generate_pine(_sample_buckets())
-    # xloc.bar_index keeps the line exactly centered on the candle
-    assert "xloc.bar_index" in src
+    # bar_time placement (bar_index placement fails far back: RE10026),
+    # using recorded bar times so the line stays centered on the candle
+    assert "xloc=xloc.bar_time" in src and "xloc=xloc.bar_index" not in src
+    assert "array.push(barTimes, time)" in src
     assert "ob - markerBars" in src and "ob + markerBars" in src
     # tunable width via integer input
     assert "input.int(" in src and "markerBars" in src

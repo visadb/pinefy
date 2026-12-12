@@ -821,8 +821,8 @@ PINE_TEMPLATE = '''//@version=6
 // per side at the volume-weighted average price: green = buys, red = sells.
 indicator("Trades {gen_date}", overlay=true, max_lines_count=500, max_labels_count=500)
 
-// Half-width of each marker in whole bars (bar_index is integer, so 1 = one bar
-// to each side, spanning the candle and slightly into its neighbours).
+// Half-width of each marker in whole bars (1 = one bar to each side, spanning
+// the candle and slightly into its neighbours).
 markerBars = input.int(1, "Marker half-width (bars)", minval=1, maxval=10)
 
 // --- embedded trade data (per-symbol, per-day buckets) --------------------
@@ -876,13 +876,32 @@ if hasData
         array.push(periodLast, bar_index)
     array.set(periodLast, array.size(periodLast) - 1, bar_index)
 
+// Open time of every bar, indexed by bar_index. Markers are drawn with
+// xloc.bar_time: drawings placed with xloc.bar_index may only be a limited
+// number of bars back from the bar that creates them (RE10026), which old
+// trades on intraday charts exceed.
+var array<int> barTimes = array.new<int>()
+if hasData and array.size(barTimes) < 100000
+    array.push(barTimes, time)
+
+// Open time of bar `i`; past the recorded bars it is extrapolated by the
+// chart timeframe (the marker's right edge may extend beyond the last bar).
+barTimeAt(int i) =>
+    int n = array.size(barTimes)
+    int t = 0
+    if i < n
+        t := array.get(barTimes, math.max(i, 0))
+    else
+        t := array.get(barTimes, n - 1) + (i - n + 1) * timeframe.in_seconds() * 1000
+    t
+
 // One centered marker line at the VWAP + a total-volume label, on bar `ob`.
 drawMarker(int ob, float vwap, float qty, bool isBuy) =>
     int xl = math.max(ob - markerBars, 0)
     color col = isBuy ? color.new(color.green, 0) : color.new(color.red, 0)
-    line.new(xl, vwap, ob + markerBars, vwap, xloc=xloc.bar_index,
-         color=col, width=2)
-    label.new(ob, na, str.tostring(qty, "#.####"),
+    line.new(barTimeAt(xl), vwap, barTimeAt(ob + markerBars), vwap,
+         xloc=xloc.bar_time, color=col, width=2)
+    label.new(barTimeAt(ob), na, str.tostring(qty, "#.####"), xloc=xloc.bar_time,
          yloc=isBuy ? yloc.belowbar : yloc.abovebar,
          style=isBuy ? label.style_label_up : label.style_label_down,
          color=col, textcolor=color.white, size=size.small)
