@@ -93,7 +93,14 @@ TICKER_ALIASES = {usdt: (f"COINBASE:{coin}USD",)
                   for coin, (_eur, usdt) in CRYPTO_TICKERS.items()}
 
 # TradingView exchange codes in the user's chosen priority order.
-EXCHANGE_PRIORITY = ("XETR", "OMXHEX", "NYSE", "NASDAQ", "CBOE")
+EXCHANGE_PRIORITY = ("XETR", "OMXHEX", "NASDAQ", "NYSE", "CBOE")
+
+# Order for US securities (see is_us_isin): US exchanges first. Nordnet quotes
+# their trade prices in USD even when the trade settles in EUR, so only a USD
+# chart lines up with the markers. US-listed ETFs come back from the search as
+# "AMEX" or "NYSE Arca".
+US_EXCHANGE_PRIORITY = ("NASDAQ", "NYSE", "AMEX", "NYSE Arca", "CBOE",
+                        "XETR", "OMXHEX")
 
 # The symbol-search endpoint's `exchange` field is sometimes a display name
 # rather than the exchange code TradingView charts actually use in tickerids
@@ -369,9 +376,15 @@ def search_tradingview(isin: str, insecure: bool = False) -> List[dict]:
     return candidates
 
 
-def pick_ticker(candidates: List[dict]) -> Optional[str]:
+def is_us_isin(isin: str) -> bool:
+    """True for securities issued in the US, by the ISIN's country prefix."""
+    return isin.startswith("US")
+
+
+def pick_ticker(candidates: List[dict], isin: str = "") -> Optional[str]:
     """Choose a 'EXCHANGE:SYMBOL' by exchange priority, else the first result.
 
+    A US ``isin`` uses the US-first order, anything else the default order.
     Candidates flagged ``found_by_isin == False`` are dropped when any row
     carries the flag (the endpoint occasionally returns loose text matches).
     """
@@ -381,12 +394,14 @@ def pick_ticker(candidates: List[dict]) -> Optional[str]:
     if not usable:
         return None
 
+    priority = US_EXCHANGE_PRIORITY if is_us_isin(isin) else EXCHANGE_PRIORITY
+
     def rank(index_cand: tuple) -> tuple:
         index, cand = index_cand
         try:
-            prio = EXCHANGE_PRIORITY.index(cand.get("exchange", ""))
+            prio = priority.index(cand.get("exchange", ""))
         except ValueError:
-            prio = len(EXCHANGE_PRIORITY)
+            prio = len(priority)
         return (prio, index)
 
     _, chosen = min(enumerate(usable), key=rank)
@@ -426,7 +441,7 @@ def resolve_all(isins: List[Tuple[str, str]], cache: Dict[str, Optional[str]],
         if need_lookup and use_network:
             try:
                 candidates = search_tradingview(isin, insecure=insecure)
-                ticker = pick_ticker(candidates)
+                ticker = pick_ticker(candidates, isin)
             except Exception as exc:  # network/parse failure: skip, report
                 print(f"  ! {isin} ({name}): lookup failed: {exc}",
                       file=sys.stderr)
@@ -458,7 +473,9 @@ def _currency_of(candidates: List[dict], ticker: Optional[str]) -> str:
 
 def _record_currency(res: Resolution, isin: str, ticker: Optional[str],
                      currency: str) -> None:
-    if ticker and currency and currency != "EUR":
+    """Note a chart whose currency differs from the trade prices' currency."""
+    expected = "USD" if is_us_isin(isin) else "EUR"
+    if ticker and currency and currency != expected:
         res.cross_currency.append((isin, ticker, currency))
 
 

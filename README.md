@@ -17,8 +17,10 @@ Give any combination; a source is included only when its argument is passed.
 
 - **Nordnet stock/ETF export** (`--nordnet`): each instrument's ISIN is resolved
   to a TradingView ticker via TradingView's symbol search, disambiguated by a
-  fixed exchange priority (`XETR → OMXHEX → NYSE → NASDAQ → CBOE`, else the best
-  remaining listing). Resolved mappings are cached in an editable
+  fixed exchange priority (`XETR → OMXHEX → NASDAQ → NYSE → CBOE`, else the best
+  remaining listing). US securities (ISIN starting with `US`) look at the US
+  exchanges first (`NASDAQ → NYSE → AMEX → NYSE Arca → CBOE → XETR → OMXHEX`),
+  because Nordnet quotes their trade prices in USD. Resolved mappings are cached in an editable
   `.pinefy_ticker_cache.json`; hand-edits always win.
 - **Crypto ledger** (`--crypto`, requires `--rates`): EUR↔{BTC,ETH,SOL}
   conversions, each shown on the Kraken EUR chart at its EUR price and on the
@@ -185,7 +187,7 @@ keyed by TradingView ticker:
       "gives": { "ticker": "XETR:TKMS", "qty": 6.7, "cost": 52.71 },
       "note": "SPIN OFF TKA -> TKMS 20:1" }
   ],
-  "XETR:NVD": [
+  "NASDAQ:NVDA": [
     { "date": "2024-06-10", "price": 0.1, "qty": 10, "note": "split 1 -> 10" }
   ]
 }

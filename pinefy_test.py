@@ -111,7 +111,37 @@ def test_pick_uses_omxhex_when_no_xetra() -> None:
 
 def test_pick_full_priority_order() -> None:
     cands = [_cand("CBOE", "A"), _cand("NASDAQ", "B"), _cand("NYSE", "C")]
-    assert pinefy.pick_ticker(cands) == "NYSE:C"
+    assert pinefy.pick_ticker(cands) == "NASDAQ:B"
+
+
+def test_pick_us_isin_prefers_us_exchange_over_xetra() -> None:
+    cands = [_cand("XETR", "CCC3"), _cand("NYSE", "KO", "USD")]
+    assert pinefy.pick_ticker(cands, "US1912161007") == "NYSE:KO"
+
+
+def test_pick_us_isin_prefers_nasdaq_over_nyse() -> None:
+    cands = [_cand("NYSE", "A", "USD"), _cand("NASDAQ", "B", "USD")]
+    assert pinefy.pick_ticker(cands, "US30303M1027") == "NASDAQ:B"
+
+
+def test_pick_us_isin_falls_back_to_xetra() -> None:
+    cands = [_cand("FWB", "A"), _cand("XETR", "B")]
+    assert pinefy.pick_ticker(cands, "US30303M1027") == "XETR:B"
+
+
+def test_pick_non_us_isin_prefers_xetra() -> None:
+    cands = [_cand("NASDAQ", "A", "USD"), _cand("XETR", "B")]
+    assert pinefy.pick_ticker(cands, "IE00B3YLTY66") == "XETR:B"
+
+
+def test_cross_currency_expects_usd_for_us_isin() -> None:
+    res = pinefy.Resolution()
+    pinefy._record_currency(res, "US30303M1027", "NASDAQ:META", "USD")
+    pinefy._record_currency(res, "IE00B3YLTY66", "XETR:SPYI", "EUR")
+    assert res.cross_currency == []
+    pinefy._record_currency(res, "US30303M1027", "XETR:FB2A", "EUR")
+    pinefy._record_currency(res, "IE00B3YLTY66", "LSE:SPYI", "USD")
+    assert [r[1] for r in res.cross_currency] == ["XETR:FB2A", "LSE:SPYI"]
 
 
 def test_pick_falls_back_to_first_when_no_priority_match() -> None:
