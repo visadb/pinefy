@@ -7,7 +7,8 @@ v6 indicator** that marks every buy and sell on the matching chart.
 and generates one `.pine` file. Apply that indicator to any of your charts and
 it draws — for that symbol only — one marker per candle per side at the
 **volume-weighted average price**: a green line for buys, red for sells, with
-the total volume labelled below (buys) / above (sells) the candle.
+the total volume labelled below (buys) / above (sells) the candle. On stock
+charts, yellow lines connect each sell to the buys it consumes in FIFO order.
 
 No third-party packages — **Python 3 standard library only**.
 
@@ -233,6 +234,21 @@ and scales with zoom.
 Manual trades are placed by their exact timestamp instead, on the candle that
 contains it. Each keeps its own price line, and the labels of same-side
 trades sharing a candle are stacked into one.
+
+## How sells connect to buys
+
+On stock and ETF charts, a thin yellow line runs from each sell marker to the marker of every buy it
+consumes, oldest buys first (FIFO). One sell can consume several buys, and one
+buy can be split over several sells. Quantities are matched per chart symbol
+after corporate action adjustments, so splits do not break the matching.
+
+- Crypto trades are not connected: there are so many that the lines would bury
+  the candles.
+- A quantity sold beyond the known holdings stays unconnected, as does a sell
+  whose buy precedes the chart's loaded history.
+- Manual trades are not connected, because their `amount` is freeform text.
+- TradingView keeps at most about 500 lines per indicator. Past that, the
+  connecting lines of the oldest sells disappear first, before any marker.
 
 ## Development
 

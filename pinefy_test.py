@@ -206,6 +206,44 @@ def test_aggregate_empty() -> None:
     assert pinefy.aggregate([]) == {}
 
 
+# --- FIFO matching ---------------------------------------------------------
+
+def _pairs(*trades: tuple) -> list:
+    """FIFO pairs of (ymd, is_buy, qty) trades on one ticker."""
+    buckets = pinefy.aggregate(
+        [_priced("X", ymd, is_buy, qty, 1.0) for ymd, is_buy, qty in trades])
+    return pinefy.fifo_pairs(buckets["X"])
+
+
+def test_fifo_sell_consumes_oldest_buys_first() -> None:
+    assert _pairs((1, True, 10), (2, True, 10), (3, True, 10),
+                  (4, False, 15)) == [(1, 4), (2, 4)]
+
+
+def test_fifo_buy_is_split_over_several_sells() -> None:
+    assert _pairs((1, True, 10), (2, False, 4), (3, True, 5),
+                  (4, False, 8)) == [(1, 2), (1, 4), (3, 4)]
+
+
+def test_fifo_exactly_consumed_buy_is_not_reused() -> None:
+    # 0.1 + 0.2 != 0.3 in floats; the residue must not create a match.
+    assert _pairs((1, True, 0.1), (2, True, 0.2), (3, False, 0.3),
+                  (4, True, 1), (5, False, 1)) == [(1, 3), (2, 3), (4, 5)]
+
+
+def test_fifo_same_day_buy_and_sell() -> None:
+    assert _pairs((1, False, 5), (1, True, 5)) == [(1, 1)]
+
+
+def test_fifo_oversold_quantity_does_not_match_later_buys() -> None:
+    assert _pairs((1, True, 5), (2, False, 8), (3, True, 5),
+                  (4, False, 5)) == [(1, 2), (3, 4)]
+
+
+def test_fifo_without_sells_is_empty() -> None:
+    assert _pairs((1, True, 5)) == []
+
+
 # --- pine generation -------------------------------------------------------
 
 def _sample_buckets() -> dict:
@@ -261,6 +299,32 @@ def test_generate_pine_has_both_colors() -> None:
     src = pinefy.generate_pine(_sample_buckets())
     assert "color.green" in src or "#" in src
     assert "color.red" in src or "#" in src
+
+
+def test_generate_pine_connects_sells_to_buys() -> None:
+    src = pinefy.generate_pine(_sample_buckets())
+    # indices into gYmd
+    assert 'gPairBuy := _toInts("0")' in src
+    assert 'gPairSell := _toInts("1")' in src
+    assert "color=color.yellow" in src
+    # connectors are drawn first, so the line limit removes them first
+    assert src.index("  drawConnector(bb") < src.index("  drawMarker(ob")
+
+
+@pytest.mark.parametrize("ticker", ["KRAKEN:BTCEUR", "BINANCE:ETHUSDT"])
+def test_generate_pine_does_not_connect_crypto(ticker) -> None:
+    src = pinefy.generate_pine(pinefy.aggregate([
+        _priced(ticker, 20260102, True, 1, 7.0),
+        _priced(ticker, 20260103, False, 1, 9.0)]))
+    assert '_toInts("20260102,20260103")' in src
+    assert "gPairBuy := array.new<int>()" in src
+    assert "gPairSell := array.new<int>()" in src
+
+
+def test_generate_pine_without_sells_has_no_pairs() -> None:
+    src = pinefy.generate_pine(
+        pinefy.aggregate([_priced("X:Y", 20260102, True, 1, 7.0)]))
+    assert "gPairBuy := array.new<int>()" in src
 
 
 def test_generate_pine_empty_is_valid_stub() -> None:
