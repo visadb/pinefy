@@ -5,6 +5,8 @@ import os
 import sys
 import tempfile
 
+import pytest
+
 import pinefy
 
 
@@ -1055,3 +1057,93 @@ def test_end_to_end_adjusts_the_embedded_pine_data() -> None:
     # qty 1000 x 2 = 2000; price 7.74 x 0.5 = 3.87; pv = 3.87 x 2000 = 7740
     assert '_toFloats("2000.0")' in src
     assert '_toFloats("7740.0")' in src
+
+
+# --- manual trades ----------------------------------------------------------
+
+MANUAL_HEADER = "symbol,timestamp,type,price,amount,note"
+
+
+def _manual_csv(tmp_path, *rows: str, header: str = MANUAL_HEADER) -> str:
+    path = tmp_path / "manual.csv"
+    path.write_text("\n".join((header,) + rows) + "\n", encoding="utf-8")
+    return str(path)
+
+
+def test_read_manual_trades(tmp_path) -> None:
+    path = _manual_csv(
+        tmp_path,
+        'OANDA:XAUEUR,2025-04-11T00:14:00+03:00,BUY,2938.08,5x20g,"Kauppa, nouto"')
+    assert pinefy.read_manual_trades(path) == [pinefy.ManualTrade(
+        ticker="OANDA:XAUEUR", time_ms=1744319640000, ymd=20250411,
+        is_buy=True, price=2938.08, amount="5x20g", note="Kauppa, nouto")]
+
+
+@pytest.mark.parametrize("row, message", [
+    ("X:Y,2025-04-11T09:14:00,BUY,1.0,a,", "UTC offset"),
+    ("X:Y,yesterday,BUY,1.0,a,", "bad timestamp"),
+    ("X:Y,2025-04-11T09:14:00Z,OSTO,1.0,a,", "type must be BUY or SELL"),
+    ("X:Y,2025-04-11T09:14:00Z,,1.0,a,", "type must be BUY or SELL"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,abc,a,", "bad price"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,nan,a,", "price must be > 0"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,0,a,", "price must be > 0"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,2938,08,a,", "expected 6 columns"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,1.0,a", "expected 6 columns"),
+    (",2025-04-11T09:14:00Z,BUY,1.0,a,", "must not be empty"),
+    ("X:Y,2025-04-11T09:14:00Z,BUY,1.0,,", "must not be empty"),
+])
+def test_read_manual_trades_rejects_bad_rows(tmp_path, row, message) -> None:
+    with pytest.raises(ValueError, match=f"line 2: .*{message}"):
+        pinefy.read_manual_trades(_manual_csv(tmp_path, row))
+
+
+def test_read_manual_trades_sell(tmp_path) -> None:
+    path = _manual_csv(tmp_path, "X:Y,2025-04-11T09:14:00Z,SELL,1.0,a,")
+    assert [t.is_buy for t in pinefy.read_manual_trades(path)] == [False]
+
+
+def test_read_manual_trades_requires_the_header(tmp_path) -> None:
+    path = _manual_csv(tmp_path, header="X:Y,2025-04-11T09:14:00Z,BUY,1.0,a,")
+    with pytest.raises(ValueError, match="header must be"):
+        pinefy.read_manual_trades(path)
+
+
+def _manual(amount: str = "a", time_ms: int = 1000,
+            ymd: int = 20250411, is_buy: bool = True) -> "pinefy.ManualTrade":
+    return pinefy.ManualTrade(ticker="OANDA:XAUEUR", time_ms=time_ms, ymd=ymd,
+                              is_buy=is_buy, price=100.0, amount=amount)
+
+
+def test_generate_pine_embeds_manual_trades_in_time_order() -> None:
+    pine = pinefy.generate_pine({}, [_manual("b", 2000, is_buy=False), _manual("a", 1000)])
+    assert ('if barstate.isfirst and (syminfo.ticker == "XAUEUR")\n'
+            '    addManual(1000, true, 100.0, "a")\n'
+            '    addManual(2000, false, 100.0, "b")\n') in pine
+    assert "_ignore" not in pine
+
+
+def test_generate_pine_escapes_manual_labels() -> None:
+    pine = pinefy.generate_pine({}, [_manual('1" {x} \\ \n y')])
+    assert 'addManual(1000, true, 100.0, "1\\" {x} \\\\ y")' in pine
+    # The label separator is a Pine escape, not a raw line break.
+    assert '+ "\\n" + txt' in pine
+
+
+def test_adjust_manual_trades_scales_only_the_price() -> None:
+    adj = {"OANDA:XAUEUR": [_adj(20250501, price=0.5, qty=2.0)]}
+    before, after = pinefy.adjust_manual_trades(
+        [_manual("5x20g"), _manual("5x20g", ymd=20250501)], adj)
+    assert (before.price, before.amount) == (50.0, "5x20g")
+    assert after.price == 100.0
+
+
+def test_cli_manual_only(tmp_path) -> None:
+    path = _manual_csv(tmp_path,
+                       "OANDA:XAUEUR,2025-04-11T09:14:00+03:00,BUY,2938.08,5x20g,n")
+    out = tmp_path / "out.pine"
+    assert pinefy.main(["--manual", path, "--output", str(out)]) == 0
+    assert 'addManual(1744352040000, true, 2938.08, "5x20g")' in out.read_text()
+
+
+def test_cli_errors_on_a_malformed_manual_file(tmp_path) -> None:
+    _expect_exit(["--manual", _manual_csv(tmp_path, "X:Y,nope,BUY,1.0,a,")])

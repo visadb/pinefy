@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Turn Nordnet stock trades and crypto conversions into a TradingView Pine v6
-indicator.
+"""Turn Nordnet stock trades, crypto conversions and manually listed trades
+into a TradingView Pine v6 indicator.
 
-Either or both sources feed one output (``trades.pine``); a source is included
-only when its argument is given:
+Any combination of sources feeds one output (``trades.pine``); a source is
+included only when its argument is given:
 
 * Nordnet stock/ETF trades (``--nordnet``) — each instrument's ISIN is resolved
   to a TradingView ticker (cached, editable).
@@ -13,15 +13,19 @@ only when its argument is given:
   ``--crypto``). Conversions filled in the same minute on the same coin and
   side are bundled into one order, and orders worth less than
   ``--min-crypto-eur`` (default 100) are dropped as dust.
+* Manually listed trades (``--manual``) — each row names its TradingView
+  symbol, exact timestamp, side, price and a freeform amount used as the label.
 
 The script draws one marker per candle per side at the volume-weighted average
 price: green for buys, red for sells, with the summed volume labelled below
-(buys) / above (sells) the candle.
+(buys) / above (sells) the candle. Manual trades are drawn individually, on
+the candle containing their timestamp.
 
 Usage:
     python3 pinefy.py --nordnet events.csv
     python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
     python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
+    python3 pinefy.py --manual manual.csv
     # flags: --no-network (cache only), --refresh, --insecure, --output,
     #        --cache, --adjustments, --min-crypto-eur
 
@@ -41,14 +45,15 @@ import bisect
 import csv
 import datetime
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import urllib.request
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # --- constants -------------------------------------------------------------
 
@@ -114,6 +119,9 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _EVENT_KEYS = {"date", "price", "qty", "gives", "note"}
 _GIVES_KEYS = {"ticker", "qty", "cost"}
+_MANUAL_COLUMNS = ("symbol", "timestamp", "type", "price", "amount",
+                   "note")
+_MANUAL_TYPES = ("BUY", "SELL")
 
 
 # --- data model ------------------------------------------------------------
@@ -164,6 +172,21 @@ class PricedTrade:
     is_buy: bool
     qty: float
     price: float
+
+
+@dataclass
+class ManualTrade:
+    """A manually listed trade, drawn at its exact timestamp.
+
+    ``amount`` is freeform label text, so these trades cannot be summed into
+    day buckets. ``ymd`` is the date in the timestamp's own UTC offset."""
+    ticker: str
+    time_ms: int  # Unix time in milliseconds
+    ymd: int
+    is_buy: bool
+    price: float
+    amount: str
+    note: str = ""  # free text; not used in the output
 
 
 @dataclass
@@ -257,6 +280,53 @@ def read_corporate_actions(path: str) -> List[CorporateAction]:
                 text=(row.get("Tapahtumateksti") or "").strip(),
             ))
     return list(seen.values())
+
+
+def read_manual_trades(path: str) -> List[ManualTrade]:
+    """Read the hand-written trade CSV.
+
+    Anything malformed raises ``ValueError``: a typo must stop the run rather
+    than quietly drop a marker."""
+    trades: List[ManualTrade] = []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != _MANUAL_COLUMNS:
+            raise ValueError(f"{path}: header must be "
+                             f"{','.join(_MANUAL_COLUMNS)}")
+        for row in reader:
+            where = f"{path}: line {reader.line_num}"
+            if None in row or None in row.values():
+                raise ValueError(f"{where}: expected {len(_MANUAL_COLUMNS)} "
+                                 "columns (quote values containing commas)")
+            trades.append(_parse_manual_row(where, row))
+    return trades
+
+
+def _parse_manual_row(where: str, row: Dict[str, str]) -> ManualTrade:
+    ticker = row["symbol"].strip()
+    amount = row["amount"].strip()
+    if not ticker or not amount:
+        raise ValueError(f"{where}: symbol and amount must not be empty")
+    try:
+        when = datetime.datetime.fromisoformat(row["timestamp"].strip())
+    except ValueError as exc:
+        raise ValueError(f"{where}: bad timestamp: {exc}") from exc
+    if when.tzinfo is None:
+        raise ValueError(f"{where}: timestamp must have a UTC offset, "
+                         "e.g. 2025-04-11T09:14:00+03:00")
+    kind = row["type"].strip()
+    if kind not in _MANUAL_TYPES:
+        raise ValueError(f"{where}: type must be {' or '.join(_MANUAL_TYPES)}")
+    try:
+        price = float(row["price"])
+    except ValueError as exc:
+        raise ValueError(f"{where}: bad price: {exc}") from exc
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"{where}: price must be > 0")
+    return ManualTrade(ticker=ticker, time_ms=int(when.timestamp() * 1000),
+                       ymd=_to_ymd(when.date().isoformat()),
+                       is_buy=(kind == "BUY"), price=price, amount=amount,
+                       note=row["note"].strip())
 
 
 # --- ISIN -> ticker resolution ---------------------------------------------
@@ -549,6 +619,26 @@ def received_trades(adj: Adjustments) -> List[PricedTrade]:
     return out
 
 
+def _factors_after(adj: Adjustments, ticker: str,
+                   ymd: int) -> Tuple[float, float]:
+    """Combined (price, qty) multipliers of the events after ``ymd``."""
+    price_factor = 1.0
+    qty_factor = 1.0
+    for event in adj.get(ticker, []):
+        if event.ymd > ymd:
+            price_factor *= event.price
+            qty_factor *= event.qty
+    return price_factor, qty_factor
+
+
+def adjust_manual_trades(trades: List[ManualTrade],
+                         adj: Adjustments) -> List[ManualTrade]:
+    """Scale manual trade prices like ``apply_adjustments``. The freeform
+    amount is left as written."""
+    return [replace(t, price=t.price * _factors_after(adj, t.ticker, t.ymd)[0])
+            for t in trades]
+
+
 def apply_adjustments(priced: List[PricedTrade],
                       adj: Adjustments) -> List[PricedTrade]:
     """Scale each trade by the corporate actions that happened after it.
@@ -558,12 +648,7 @@ def apply_adjustments(priced: List[PricedTrade],
     events within a ticker does not matter."""
     out: List[PricedTrade] = []
     for p in priced:
-        price_factor = 1.0
-        qty_factor = 1.0
-        for event in adj.get(p.ticker, []):
-            if event.ymd > p.ymd:
-                price_factor *= event.price
-                qty_factor *= event.qty
+        price_factor, qty_factor = _factors_after(adj, p.ticker, p.ymd)
         if price_factor == 1.0 and qty_factor == 1.0:
             out.append(p)
         else:
@@ -790,6 +875,29 @@ def _pine_array(name: str, values: List[str], type_hint: str) -> str:
     return f'    {name} := {fn}("{",".join(values)}")'
 
 
+def _pine_string(text: str) -> str:
+    """Quote text as a Pine string literal (which must fit on one line)."""
+    text = " ".join(text.split())
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _symbol_guard(ticker: str) -> str:
+    """Pine condition: this is the first bar of a chart showing ``ticker``."""
+    tickerids = (ticker,) + TICKER_ALIASES.get(ticker, ())
+    symbols = [t.split(":", 1)[1] if ":" in t else t for t in tickerids]
+    matches = [f"syminfo.ticker == {_pine_string(s)}" for s in symbols]
+    return f"if barstate.isfirst and ({' or '.join(matches)})"
+
+
+def _manual_block(ticker: str, trades: List[ManualTrade]) -> str:
+    """One top-level `if` block loading a symbol's manual trades."""
+    lines = [_symbol_guard(ticker)]
+    for t in sorted(trades, key=lambda t: t.time_ms):
+        lines.append(f"    addManual({t.time_ms}, {str(t.is_buy).lower()}, "
+                     f"{_num(t.price)}, {_pine_string(t.amount)})")
+    return "\n".join(lines)
+
+
 def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     """One top-level `if barstate.isfirst and <symbol matches>` block loading a
     symbol's day buckets. Kept un-nested (one `if` per symbol) so no single
@@ -800,12 +908,8 @@ def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
     buy_pv = [_num(by_day[d].buy_pv) for d in days]
     sell_q = [_num(by_day[d].sell_qty) for d in days]
     sell_pv = [_num(by_day[d].sell_pv) for d in days]
-    tickerids = (ticker,) + TICKER_ALIASES.get(ticker, ())
-    symbols = [t.split(":", 1)[1] if ":" in t else t for t in tickerids]
-    matches = [f'syminfo.ticker == "{s}"' for s in symbols]
-    guard = " or ".join(matches)
     lines = [
-        f"if barstate.isfirst and ({guard})",
+        _symbol_guard(ticker),
         _pine_array("gYmd", ymds, "int"),
         _pine_array("gBuyQ", buy_q, "float"),
         _pine_array("gBuyPV", buy_pv, "float"),
@@ -817,8 +921,9 @@ def _symbol_block(ticker: str, by_day: Dict[int, DayBucket]) -> str:
 
 PINE_TEMPLATE = '''//@version=6
 // Generated by pinefy.py — do not edit by hand; regenerate from the Nordnet
-// stock export and the crypto ledger (transaktiot.csv). One marker per candle
-// per side at the volume-weighted average price: green = buys, red = sells.
+// stock export, the crypto ledger (transaktiot.csv) and the manual trade
+// list. One marker per candle per side at the volume-weighted average price:
+// green = buys, red = sells. Manual trades each get their own line.
 indicator("Trades {gen_date}", overlay=true, max_lines_count=500, max_labels_count=500)
 
 // Half-width of each marker in whole bars (1 = one bar to each side, spanning
@@ -834,6 +939,18 @@ var array<float> gBuyQ   = array.new<float>()
 var array<float> gBuyPV  = array.new<float>()
 var array<float> gSellQ  = array.new<float>()
 var array<float> gSellPV = array.new<float>()
+
+// Manual trades for the current chart symbol: exact time, side, price, label.
+var array<int>    gManTime  = array.new<int>()
+var array<bool>   gManBuy   = array.new<bool>()
+var array<float>  gManPrice = array.new<float>()
+var array<string> gManText  = array.new<string>()
+
+addManual(int t, bool isBuy, float price, string txt) =>
+    array.push(gManTime, t)
+    array.push(gManBuy, isBuy)
+    array.push(gManPrice, price)
+    array.push(gManText, txt)
 
 _toFloats(s) =>
     out = array.new<float>()
@@ -854,6 +971,7 @@ _toInts(s) =>
 {symbol_blocks}
 
 hasData = array.size(gYmd) > 0
+hasManual = array.size(gManTime) > 0
 
 barYmd() =>
     year(time) * 10000 + month(time) * 100 + dayofmonth(time)
@@ -881,7 +999,7 @@ if hasData
 // number of bars back from the bar that creates them (RE10026), which old
 // trades on intraday charts exceed.
 var array<int> barTimes = array.new<int>()
-if hasData and array.size(barTimes) < 100000
+if (hasData or hasManual) and array.size(barTimes) < 100000
     array.push(barTimes, time)
 
 // Open time of bar `i`; past the recorded bars it is extrapolated by the
@@ -895,16 +1013,26 @@ barTimeAt(int i) =>
         t := array.get(barTimes, n - 1) + (i - n + 1) * timeframe.in_seconds() * 1000
     t
 
-// One centered marker line at the VWAP + a total-volume label, on bar `ob`.
-drawMarker(int ob, float vwap, float qty, bool isBuy) =>
+markerColor(bool isBuy) =>
+    isBuy ? color.new(color.green, 0) : color.new(color.red, 0)
+
+// One centered marker line at `price`, on bar `ob`.
+drawLine(int ob, float price, bool isBuy) =>
     int xl = math.max(ob - markerBars, 0)
-    color col = isBuy ? color.new(color.green, 0) : color.new(color.red, 0)
-    line.new(barTimeAt(xl), vwap, barTimeAt(ob + markerBars), vwap,
-         xloc=xloc.bar_time, color=col, width=2)
-    label.new(barTimeAt(ob), na, str.tostring(qty, "#.####"), xloc=xloc.bar_time,
+    line.new(barTimeAt(xl), price, barTimeAt(ob + markerBars), price,
+         xloc=xloc.bar_time, color=markerColor(isBuy), width=2)
+
+// A label below (buys) / above (sells) bar `ob`.
+drawLabel(int ob, string txt, bool isBuy) =>
+    label.new(barTimeAt(ob), na, txt, xloc=xloc.bar_time,
          yloc=isBuy ? yloc.belowbar : yloc.abovebar,
          style=isBuy ? label.style_label_up : label.style_label_down,
-         color=col, textcolor=color.white, size=size.small)
+         color=markerColor(isBuy), textcolor=color.white, size=size.small)
+
+// A line at the VWAP + a total-volume label, on bar `ob`.
+drawMarker(int ob, float vwap, float qty, bool isBuy) =>
+    drawLine(ob, vwap, isBuy)
+    drawLabel(ob, str.tostring(qty, "#.####"), isBuy)
 
 acc(m, k, v) =>
     map.put(m, k, (na(map.get(m, k)) ? 0.0 : map.get(m, k)) + v)
@@ -952,17 +1080,44 @@ if hasData and barstate.islast and not drawn
                 int ob = array.get(sk, j)
                 float q = map.get(mSelQ, ob)
                 drawMarker(ob, map.get(mSelPV, ob) / q, q, false)
+
+// Manual trades: placed on the last bar opening at or before the exact
+// trade time, which is right on every timeframe and for sessions that open on
+// the previous calendar day. Each gets its own price line; the labels of
+// same-side trades sharing a candle are stacked into one.
+drawManual(bool isBuy) =>
+    map<int, string> mText = map.new<int, string>()
+    for i = 0 to array.size(gManTime) - 1
+        int t = array.get(gManTime, i)
+        if array.get(gManBuy, i) == isBuy and array.get(barTimes, 0) <= t
+            int ob = array.binary_search_leftmost(barTimes, t)
+            string txt = array.get(gManText, i)
+            drawLine(ob, array.get(gManPrice, i), isBuy)
+            map.put(mText, ob, map.contains(mText, ob) ? map.get(mText, ob) + "\\n" + txt : txt)
+    array<int> mk = map.keys(mText)
+    if array.size(mk) > 0
+        for j = 0 to array.size(mk) - 1
+            int ob = array.get(mk, j)
+            drawLabel(ob, map.get(mText, ob), isBuy)
+
+var bool manualDrawn = false
+if hasManual and barstate.islast and not manualDrawn
+    manualDrawn := true
+    drawManual(true)
+    drawManual(false)
 '''
 
 
-def generate_pine(buckets: Buckets) -> str:
-    if buckets:
-        blocks = "\n".join(
-            _symbol_block(ticker, buckets[ticker])
-            for ticker in sorted(buckets)
-        )
-    else:
-        blocks = "// no resolved symbols\nint _ignore = 0"
+def generate_pine(buckets: Buckets,
+                  manual: Sequence[ManualTrade] = ()) -> str:
+    by_ticker: Dict[str, List[ManualTrade]] = {}
+    for t in manual:
+        by_ticker.setdefault(t.ticker, []).append(t)
+    parts = [_symbol_block(ticker, buckets[ticker])
+             for ticker in sorted(buckets)]
+    parts += [_manual_block(ticker, by_ticker[ticker])
+              for ticker in sorted(by_ticker)]
+    blocks = "\n".join(parts) or "// no resolved symbols\nint _ignore = 0"
     gen_date = datetime.date.today().isoformat()
     return PINE_TEMPLATE.format(symbol_blocks=blocks, gen_date=gen_date)
 
@@ -1052,6 +1207,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "omitted if not given; requires --rates)")
     ap.add_argument("--rates",
                     help="USD-per-EUR daily CSV; required with --crypto")
+    ap.add_argument("--manual",
+                    help="CSV of manually listed trades, with columns "
+                         f"{','.join(_MANUAL_COLUMNS)}")
     ap.add_argument("--min-crypto-eur", type=float,
                     default=DEFAULT_MIN_CRYPTO_EUR,
                     help=f"drop crypto orders worth less than this many EUR "
@@ -1070,8 +1228,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="disable TLS verification (for intercepting proxies)")
     args = ap.parse_args(argv)
 
-    if not args.nordnet and not args.crypto:
-        ap.error("nothing to do: give --nordnet and/or --crypto")
+    if not args.nordnet and not args.crypto and not args.manual:
+        ap.error("nothing to do: give --nordnet, --crypto and/or --manual")
     if args.crypto and not args.rates:
         ap.error("--rates is required when --crypto is given")
     if args.min_crypto_eur < 0:
@@ -1079,12 +1237,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     for flag, path in (("--nordnet", args.nordnet),
                        ("--crypto", args.crypto),
                        ("--rates", args.rates),
+                       ("--manual", args.manual),
                        ("--adjustments", args.adjustments)):
         if path and not os.path.exists(path):
             ap.error(f"{flag}: file not found: {path}")
 
     try:
         adj = load_adjustments(args.adjustments or DEFAULT_ADJUSTMENTS)
+        manual = read_manual_trades(args.manual) if args.manual else []
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -1093,19 +1253,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         priced += _stock_priced(args, adj)
     if args.crypto:
         priced += _crypto_priced(args)
+    if args.manual:
+        print(f"Read {len(manual)} manual trade(s) from {args.manual}.")
     received = received_trades(adj)
     priced += received
     for line in adjustment_summary(priced, adj, received):
         print(line)
     priced = apply_adjustments(priced, adj)
     buckets = aggregate(priced)
-    pine = generate_pine(buckets)
+    pine = generate_pine(buckets, adjust_manual_trades(manual, adj))
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(pine)
 
     n_days = sum(len(d) for d in buckets.values())
-    print(f"\nWrote {args.output}: {len(buckets)} chart symbol(s), "
-          f"{n_days} candle-day bucket(s).")
+    symbols = set(buckets) | {t.ticker for t in manual}
+    print(f"\nWrote {args.output}: {len(symbols)} chart symbol(s), "
+          f"{n_days} candle-day bucket(s), {len(manual)} manual trade(s).")
     return 0
 
 

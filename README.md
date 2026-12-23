@@ -13,7 +13,7 @@ No third-party packages — **Python 3 standard library only**.
 
 ## Sources
 
-Give either or both; a source is included only when its argument is passed.
+Give any combination; a source is included only when its argument is passed.
 
 - **Nordnet stock/ETF export** (`--nordnet`): each instrument's ISIN is resolved
   to a TradingView ticker via TradingView's symbol search, disambiguated by a
@@ -25,6 +25,9 @@ Give either or both; a source is included only when its argument is passed.
   Binance USDT chart at `EUR price × (USD per EUR)` from the `--rates` daily
   series (as-of-previous lookup). Partial fills of one order are bundled by
   minute, and orders under `--min-crypto-eur` (default 100) are dropped as dust.
+- **Manual trades** (`--manual`): a hand-written CSV for anything else, such
+  as physical gold. Each row names its TradingView symbol, exact time, side,
+  price and label text.
 
 ## Usage
 
@@ -35,8 +38,12 @@ python3 pinefy.py --nordnet events.csv
 # Crypto only (rates required)
 python3 pinefy.py --crypto ledger.csv --rates eurusd.csv
 
-# Both, into one indicator
-python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv
+# Manual trades only
+python3 pinefy.py --manual manual.csv
+
+# All, into one indicator
+python3 pinefy.py --nordnet events.csv --crypto ledger.csv --rates eurusd.csv \
+    --manual manual.csv
 ```
 
 Then paste `trades.pine` (default output) into TradingView's Pine editor and add
@@ -142,6 +149,27 @@ from
 Gaps (weekends/holidays) are fine; the most recent value on or before each trade
 date is used.
 
+### `--manual` — manually listed trades
+
+**UTF-8, comma-separated**, with exactly this header row.
+
+| Column | Meaning |
+| --- | --- |
+| `symbol` | TradingView symbol, e.g. `OANDA:XAUEUR` (gold, EUR per ounce) |
+| `timestamp` | ISO 8601 time with a UTC offset, e.g. `2025-04-11T09:14:00+03:00` |
+| `type` | `BUY` or `SELL` |
+| `price` | Price in the chart's own unit and currency, `.` as decimal separator |
+| `amount` | Freeform text, shown as the marker's label |
+| `note` | Freeform text, ignored by the tool; may be empty |
+
+```csv
+symbol,timestamp,type,price,amount,note
+OANDA:XAUEUR,2024-03-01T12:00:00+02:00,BUY,1900.50,1x50g,"Bought at a shop, in cash"
+```
+
+Quote values that contain commas. A malformed row stops the run with an error.
+`--adjustments` factors scale the price but leave `amount` as written.
+
 ### `--adjustments` — corporate action adjustments (optional)
 
 TradingView charts show *adjusted* history: a split or a spin-off rescales
@@ -199,6 +227,10 @@ on weekly/monthly — and merged (total quantity, VWAP price). Intraday, a day's
 trades land on the **middle candle of the day** (the ledger has no intraday
 timestamps). The marker line is centered with `xloc.bar_index`, so it stays put
 and scales with zoom.
+
+Manual trades are placed by their exact timestamp instead, on the candle that
+contains it. Each keeps its own price line, and the labels of same-side
+trades sharing a candle are stacked into one.
 
 ## Development
 
